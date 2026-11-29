@@ -110,8 +110,7 @@ manifest.json
 `Toolchain.applyPackPatches()` / `finalizePack()` 幂等执行；`PACK_VERSION` 变了老标记自动失效。
 `.ok-<PACK_VERSION>`（现在是 `.ok-4`）是「资源包已就绪」的唯一标记。
 
-| # | 修补 | 实现 | 为什么 |
-|---|---|---|---|
+| # | 修补 | 实现 | 为什么 ||---|---|---|---|
 | 1 | `tools/cmake/bin/{ninja,cmake,make}` 里的 Termux shell 路径 → `/system/bin/sh`（**等长字节替换**，多余补 NUL） | `patchTermuxShell()` | Termux 版 ninja 把 shell 硬编码成 Termux 路径，每条命令 `code=127` |
 | 2 | `serial/tools/list_ports_posix.py` 给 Android 加分支返回 `[]` | `patchPyserial()` | 平台未知时 pyserial 直接 `raise ImportError`，esptool 一 import 就炸 |
 | 3 | `site-packages/espforge_pack.pth` 写入 `$P/tools/python-site` | `patchPythonPath()` | `idf.py` 给子进程的环境会丢 `PYTHONPATH` |
@@ -219,6 +218,21 @@ $bin='D:\DSH\toolchain\ndk\android-ndk-r27c\toolchains\llvm\prebuilt\windows-x86
 
 **注意**：`SIG_IGN` 没用（内核是 KILL_PROCESS，不是可捕获的 TRAP）；
 seccomp 过滤器只能叠加不能放宽，所以只能从「别调那个 syscall」入手。
+
+### 换目标芯片（ESP32 / ESP32-S3）
+
+`chip` 只是一个全局选择，真正的目标记在每个工程的 `sdkconfig` 里（`CONFIG_IDF_TARGET="esp32"`）。
+只把 `IDF_TARGET` 环境变量换掉会直接报错：
+
+```
+Project sdkconfig '…/sdkconfig' was generated for target 'esp32',
+but environment variable IDF_TARGET is set to 'esp32s3'.
+Run 'idf.py set-target esp32s3' …
+```
+
+所以 `build()` 里先比对 `sdkconfig` 的目标：不一致就先跑一次
+`idf.py set-target <chip>`（IDF 会自己 fullclean、重建 sdkconfig 与 build/），再正常构建。
+首次切换大约多花 60–70 秒（S3 是 971 个目标，esp32 是 930 个），之后就是增量构建。
 
 ---
 

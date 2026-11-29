@@ -582,7 +582,25 @@ class IdeController(private val activity: MainActivity) {
 
     fun chooseChip(id: String) {
         chip = id
-        toast = "目标芯片：" + chipLabel(id)
+        val cfg = project?.let { projectTarget(it.dir) }
+        toast = if (cfg != null && cfg != id) {
+            "目标芯片：" + chipLabel(id) + "（下次构建会切换目标并重建 build/）"
+        } else {
+            "目标芯片：" + chipLabel(id)
+        }
+    }
+
+    /** 读工程 sdkconfig 里记录的目标芯片；没有 sdkconfig 就返回 null */
+    private fun projectTarget(dir: java.io.File): String? = try {
+        val f = java.io.File(dir, "sdkconfig")
+        if (!f.isFile) {
+            null
+        } else {
+            f.readLines().firstOrNull { it.startsWith("CONFIG_IDF_TARGET=") }
+                ?.substringAfter('=')?.trim()?.trim('"')
+        }
+    } catch (_: Throwable) {
+        null
     }
 
     private fun appendBuild(line: String) {
@@ -642,22 +660,56 @@ class IdeController(private val activity: MainActivity) {
                     }
                 } else {
                     Toolchain.ensureIdfPythonEnv()
-                    val code = Toolchain.runStreaming(
-                        listOf(
-                            Toolchain.pythonExe().absolutePath,
-                            File(Toolchain.idfPath, "tools/idf.py").absolutePath,
-                            "build",
-                        ),
-                        p.dir,
-                        Toolchain.env(chip),
-                    ) { line -> ui { appendBuild(line) } }
-                    val secs = (System.currentTimeMillis() - started) / 1000
-                    ui {
-                        building = false
-                        buildOk = code == 0
-                        buildInfo = if (code == 0) "构建成功 · ${secs}s" else "构建失败（$code）· ${secs}s"
-                        statusLine = buildInfo
-                        appendBuild(if (code == 0) "── 构建成功 ──" else "── 构建失败 ──")
+                    // 换过目标芯片：sdkconfig 里还是旧目标，必须先 set-target（会重建 sdkconfig 和 build/）
+                    var proceed = true
+                    val configured = projectTarget(p.dir)
+                    if (configured != null && configured != chip) {
+                        ui {
+                            buildInfo = "切换目标到 " + chipLabel()
+                            appendBuild("── 工程原目标是 $configured，切换到 $chip ──")
+                            appendBuild("── 会重建 sdkconfig 与 build/，首次构建会慢一些 ──")
+                        }
+                        val ret = Toolchain.runStreaming(
+                            listOf(
+                                Toolchain.pythonExe().absolutePath,
+                                File(Toolchain.idfPath, "tools/idf.py").absolutePath,
+                                "set-target",
+                                chip,
+                            ),
+                            p.dir,
+                            Toolchain.env(chip),
+                        ) { line -> ui { appendBuild(line) } }
+                        if (ret != 0) {
+                            proceed = false
+                            val secs0 = (System.currentTimeMillis() - started) / 1000
+                            ui {
+                                building = false
+                                buildOk = false
+                                buildInfo = "切换目标失败（$ret）· ${secs0}s"
+                                statusLine = buildInfo
+                                appendBuild("── 目标切换失败 ──")
+                                toast = "切换目标芯片失败，详见构建面板"
+                            }
+                        }
+                    }
+                    if (proceed) {
+                        val code = Toolchain.runStreaming(
+                            listOf(
+                                Toolchain.pythonExe().absolutePath,
+                                File(Toolchain.idfPath, "tools/idf.py").absolutePath,
+                                "build",
+                            ),
+                            p.dir,
+                            Toolchain.env(chip),
+                        ) { line -> ui { appendBuild(line) } }
+                        val secs = (System.currentTimeMillis() - started) / 1000
+                        ui {
+                            building = false
+                            buildOk = code == 0
+                            buildInfo = if (code == 0) "构建成功 · ${secs}s" else "构建失败（$code）· ${secs}s"
+                            statusLine = buildInfo
+                            appendBuild(if (code == 0) "── 构建成功 ──" else "── 构建失败 ──")
+                        }
                     }
                 }
             }
