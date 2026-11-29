@@ -778,6 +778,109 @@ class IdeController(private val activity: MainActivity) {
     var boardInfo by mutableStateOf<List<Pair<String, String>>>(emptyList())
         private set
 
+    /** 最近一次串口里出现的崩溃 */
+    var panicReason by mutableStateOf("")
+        private set
+    var panicFrames by mutableStateOf<List<com.espforge.ide.run.PanicFrame>>(emptyList())
+        private set
+
+    private val serialLineBuf = StringBuilder()
+
+    fun clearPanic() {
+        panicReason = ""
+        panicFrames = emptyList()
+    }
+
+    /** 打开文件并跳到指定行（崩溃帧点击用） */
+    fun openFileAt(path: String, line: Int) {
+        val f = File(path)
+        if (!f.isFile) {
+            toast = "源文件不在工程里：" + File(path).name
+            return
+        }
+        open(f)
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            js("CP.gotoLine($line,1)")
+        }, 300)
+    }
+
+    /**
+     * 串口逐行嗅探 panic：Guru Meditation / Backtrace。
+     * 抓到 backtrace 就丢到后台线程跑 addr2line，结果同时写进面板和串口。
+     */
+    private fun scanPanicLine(line: String) {
+        com.espforge.ide.run.PanicDecoder.reasonOf(line)?.let { reason ->
+            ui {
+                panicReason = reason
+                panicFrames = emptyList()
+                statusLine = "检测到崩溃"
+            }
+            return
+        }
+        val addrs = com.espforge.ide.run.PanicDecoder.addressesOf(line) ?: return
+        val p = project ?: return
+        val chipNow = chip
+        Thread({
+            val frames = com.espforge.ide.run.PanicDecoder.symbolize(p.dir, chipNow, addrs)
+            ui {
+                panicFrames = frames
+                bottomTab = DEBUG_TAB
+                statusLine = if (frames.any { it.hasSource }) "崩溃已解析" else "崩溃地址无法定位源码"
+                if (frames.isNotEmpty()) {
+                    val block = buildString {
+                        append("\r\n")
+                        append("—— 崩溃分析（点击「调试」面板里的帧可跳转）——\r\n")
+                        frames.forEachIndexed { i, f -> append("#%-2d %s\r\n".format(i, f.display())) }
+                    }
+                    val b64 = Base64.encodeToString(block.toByteArray(), Base64.NO_WRAP)
+                    try {
+                        serialView?.evaluateJavascript("CP.term.write('$b64')", null)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }, "panic-decode").start()
+    }
+
+    /** 自检：用 ELF 里 app_main 的地址走一遍解码链路 */
+    fun testPanicDecode() {
+        val p = project ?: run { toast = "先打开一个工程"; return }
+        bottomTab = DEBUG_TAB
+        showTerminal = true
+        Thread({
+            try {
+                val elf = com.espforge.ide.run.PanicDecoder.findElf(p.dir)
+                    ?: throw IllegalStateException("build/ 里没有 .elf")
+                val nm = File(Toolchain.xtensaDir(chip), "bin/xtensa-$chip-elf-nm")
+                if (!nm.isFile) throw IllegalStateException("工具链里没有 nm")
+                val pb = ProcessBuilder(nm.absolutePath, elf.absolutePath).redirectErrorStream(true)
+                pb.environment().putAll(Toolchain.env(chip))
+                val out = pb.start().inputStream.bufferedReader().readText()
+                val line = out.lines().firstOrNull { it.trim().endsWith(" app_main") }
+                    ?: throw IllegalStateException("ELF 里找不到 app_main")
+                val addr = line.trim().split(Regex("\\s+")).firstOrNull()?.toLongOrNull(16)
+                    ?: throw IllegalStateException("解析地址失败：$line")
+                // 走一遍真实的串口行解析（和 panic 时同一个入口）
+                val synthetic = "Guru Meditation Error: Core  0 panic'ed (LoadProhibited). Exception was unhandled."
+                val backtrace = "Backtrace: 0x%08x:0x3fcebd40 0x%08x:0x3fcebd60".format(addr, addr)
+                val parsed = com.espforge.ide.run.PanicDecoder.addressesOf(backtrace)
+                    ?: throw IllegalStateException("Backtrace 行解析失败")
+                val frames = com.espforge.ide.run.PanicDecoder.symbolize(p.dir, chip, parsed)
+                ui {
+                    panicReason = synthetic
+                    panicFrames = frames
+                    statusLine = if (frames.any { it.hasSource }) {
+                        "自检通过：行解析 + addr2line 都能定位源码"
+                    } else {
+                        "自检失败：没定位到源码"
+                    }
+                }
+            } catch (t: Throwable) {
+                ui { toast = "自检失败：" + (t.message ?: "未知错误") }
+            }
+        }, "panic-selftest").start()
+    }
+
     /** OpenOCD 进程（调试用） */
     private var openocdProc: Process? = null
 
@@ -1356,6 +1459,24 @@ class IdeController(private val activity: MainActivity) {
      */
     fun serialWrite(data: ByteArray) {
         if (data.isEmpty()) return
+        // 先做逐行嗅探（崩溃分析），再显示
+        try {
+            val text = String(data, Charsets.UTF_8)
+            synchronized(serialLineBuf) {
+                serialLineBuf.append(text)
+                while (true) {
+                    val idx = serialLineBuf.indexOf("\n")
+                    if (idx < 0) break
+                    val line = serialLineBuf.substring(0, idx).trimEnd('\r')
+                    serialLineBuf.delete(0, idx + 1)
+                    if (line.isNotEmpty()) scanPanicLine(line)
+                }
+                if (serialLineBuf.length > 8192) {
+                    serialLineBuf.setLength(0)
+                }
+            }
+        } catch (_: Throwable) {
+        }
         ui {
             serialRxBytes += data.size
             if (!serialReady) {

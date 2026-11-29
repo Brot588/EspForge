@@ -89,7 +89,8 @@ class MainActivity : ComponentActivity() {
             intent?.getBooleanExtra("build", false) == true ||
             intent?.getBooleanExtra("jtag", false) == true ||
             intent?.getBooleanExtra("bb", false) == true ||
-            intent?.getBooleanExtra("openocd", false) == true
+            intent?.getBooleanExtra("openocd", false) == true ||
+            intent?.getBooleanExtra("panic", false) == true
         ) {
             val wantFlash = intent?.getBooleanExtra("flash", false) == true
             val wantProbe = intent?.getBooleanExtra("probe", false) == true
@@ -97,7 +98,15 @@ class MainActivity : ComponentActivity() {
             val wantJtag = intent?.getBooleanExtra("jtag", false) == true
             val wantBb = intent?.getBooleanExtra("bb", false) == true
             val wantOcd = intent?.getBooleanExtra("openocd", false) == true
+            val wantPanic = intent?.getBooleanExtra("panic", false) == true
             android.os.Handler(mainLooper).postDelayed({
+                if (wantPanic) {
+                    try {
+                        controller.testPanicDecode()
+                    } catch (_: Throwable) {
+                    }
+                    return@postDelayed
+                }
                 if (wantOcd) {
                     try {
                         if (!controller.serialOpen) controller.connectSerial()

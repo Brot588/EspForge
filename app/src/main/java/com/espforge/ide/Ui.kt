@@ -1459,56 +1459,140 @@ private fun DebugContent(c: IdeController) {
                 modifier = Modifier.weight(1f),
             )
         }
-        if (c.boardInfo.isEmpty()) {
-            Box(
-                Modifier.fillMaxWidth().weight(1f),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        when {
+            c.panicFrames.isNotEmpty() -> {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                ) {
                     Text(
-                        if (c.serialOpen) "点右上开始调试" else "先连上 USB 串口",
+                        c.panicReason.ifBlank { "崩溃回溯" },
                         fontSize = 11.sp,
-                        color = Muted,
+                        color = Color(0xFFFF8A80),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Spacer(Modifier.height(6.dp))
-                    Box(
-                        Modifier.clickable { c.probe() }.padding(horizontal = 6.dp, vertical = 3.dp),
-                    ) {
-                        Text("读取板子信息", fontSize = 11.sp, color = Color(0xFF82AAFF))
+                    LazyColumn {
+                        items(c.panicFrames.size) { i ->
+                            val f = c.panicFrames[i]
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 3.dp)
+                                    .clickable(enabled = f.hasSource) {
+                                        if (f.hasSource) c.openFileAt(f.file!!, f.line)
+                                    },
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "#$i",
+                                    fontSize = 11.sp,
+                                    color = Muted,
+                                    modifier = Modifier.width(24.dp),
+                                )
+                                Text(
+                                    "0x%08X".format(f.addr),
+                                    fontSize = 11.sp,
+                                    color = Color(0xFF9AA4B2),
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier.width(92.dp),
+                                )
+                                Text(
+                                    f.func ?: "??",
+                                    fontSize = 11.sp,
+                                    color = Color(0xFF82AAFF),
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    if (f.hasSource) "${f.shortFile()}:${f.line}" else "",
+                                    fontSize = 11.sp,
+                                    color = Color(0xFF7FD88F),
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                     }
                 }
             }
-        } else {
-            LazyColumn(
-                Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-            ) {
-                items(c.boardInfo) { pair ->
-                    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+            c.boardInfo.isNotEmpty() -> {
+                LazyColumn(
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                ) {
+                    items(c.boardInfo) { pair ->
+                        Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                            Text(
+                                pair.first,
+                                fontSize = 11.sp,
+                                color = Muted,
+                                modifier = Modifier.width(112.dp),
+                            )
+                            Text(
+                                pair.second,
+                                fontSize = 11.sp,
+                                color = Color(0xFFC2C9D6),
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                    }
+                }
+            }
+            else -> {
+                Box(
+                    Modifier.fillMaxWidth().weight(1f),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            pair.first,
+                            "板子崩溃时会自动解析到这里",
                             fontSize = 11.sp,
                             color = Muted,
-                            modifier = Modifier.width(112.dp),
                         )
+                        Spacer(Modifier.height(2.dp))
                         Text(
-                            pair.second,
-                            fontSize = 11.sp,
-                            color = Color(0xFFC2C9D6),
-                            fontFamily = FontFamily.Monospace,
+                            "（Guru Meditation / Backtrace → 源码行，可点击跳转）",
+                            fontSize = 10.sp,
+                            color = Color(0xFF4A5261),
                         )
+                        Spacer(Modifier.height(8.dp))
+                        Row {
+                            Box(Modifier.clickable { c.testPanicDecode() }.padding(horizontal = 6.dp, vertical = 3.dp)) {
+                                Text("自检解析", fontSize = 11.sp, color = Color(0xFF82AAFF))
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Box(Modifier.clickable { c.probe() }.padding(horizontal = 6.dp, vertical = 3.dp)) {
+                                Text("读取板子信息", fontSize = 11.sp, color = Color(0xFF82AAFF))
+                            }
+                        }
                     }
                 }
             }
         }
-        Text(
-            "USB-JTAG 通道已打通（IDCODE 可读），正在接入 OpenOCD 做断点/单步/变量。",
-            fontSize = 10.sp,
-            color = Muted,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-        )
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "崩溃回溯自动符号化（addr2line + build/*.elf）；源码级断点需 OpenOCD，暂缓。",
+                fontSize = 10.sp,
+                color = Muted,
+                modifier = Modifier.weight(1f),
+            )
+            if (c.panicFrames.isNotEmpty() || c.boardInfo.isNotEmpty()) {
+                Box(Modifier.clickable { c.clearPanic() }.padding(horizontal = 6.dp)) {
+                    Text("清空", fontSize = 10.sp, color = Color(0xFF9AA4B2))
+                }
+            }
+        }
     }
 }
 
