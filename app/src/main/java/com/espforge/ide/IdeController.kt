@@ -1704,6 +1704,12 @@ class IdeController(private val activity: MainActivity) {
                     statusLine = "烧录完成"
                     toast = "烧录完成"
                 }
+                // 烧完直接切到串口，看新固件的启动日志（工程里通常有 ESP_LOG）
+                if (wasOpen && serialOpen) {
+                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                        ui { if (serialOpen) bottomTab = SERIAL_TAB }
+                    }, 1200)
+                }
             } catch (t: Throwable) {
                 ui {
                     flashing = false
