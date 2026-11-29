@@ -1418,18 +1418,6 @@ private fun SmallAction(label: String, onClick: () -> Unit) {
 
 /** 带文字的窄按钮（面板头部用，能放两三个汉字） */
 @Composable
-private fun SmallTextAction(label: String, onClick: () -> Unit) {
-    Box(
-        Modifier
-            .height(24.dp)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 7.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(label, fontSize = 11.sp, color = Color(0xFF9AA4B2), maxLines = 1)
-    }
-}
-@Composable
 private fun DebugContent(c: IdeController) {
     Column(Modifier.fillMaxSize().background(Color(0xFF141821))) {
         Row(
@@ -1448,11 +1436,9 @@ private fun DebugContent(c: IdeController) {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            SmallTextAction("探测") { c.probe() }
-            Spacer(Modifier.width(4.dp))
-            SmallTextAction("复位") { c.serialReset() }
-            Spacer(Modifier.width(4.dp))
-            SmallTextAction("下载模式") { c.serialToBootloader() }
+            DockAction(Icons.Filled.Usb, "探测芯片") { c.probe() }
+            DockAction(Icons.Filled.Refresh, "复位芯片", enabled = c.serialOpen) { c.serialReset() }
+            DockAction(Icons.Filled.Download, "进入下载模式", enabled = c.serialOpen) { c.serialToBootloader() }
         }
         if (c.boardInfo.isEmpty()) {
             Box(
