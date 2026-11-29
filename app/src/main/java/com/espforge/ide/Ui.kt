@@ -1849,7 +1849,7 @@ private fun IdeDialogs(c: IdeController) {
 
         "about" -> AlertDialog(
             onDismissRequest = { c.closeDialog() },
-            title = { Text("关于 CodePad") },
+            title = { Text("关于 EspForge") },
             text = {
                 Column {
                     Text("EspForge ${c.appVersion}", fontWeight = FontWeight.SemiBold)
@@ -1858,9 +1858,16 @@ private fun IdeDialogs(c: IdeController) {
                         "Android 平板上的 ESP32 IDE：\n" +
                             "· 官方 ESP-IDF 工程结构（CMake + idf.py）\n" +
                             "· 内置 xtensa 交叉工具链，离线编译\n" +
-                            "· USB 烧录 + 串口监视 + gdbstub 断点调试\n" +
+                            "· USB 烧录（含 S3 原生 USB-JTAG）+ 串口监视\n" +
+                            "· 崩溃回溯解码：panic 自动变成 源码文件:行号\n" +
                             "· 芯片支持：ESP32 / ESP32-S3",
                         fontSize = 12.sp,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "github.com/Brot588/EspForge\nGPL-3.0",
+                        fontSize = 11.sp,
+                        color = Muted,
                     )
                 }
             },

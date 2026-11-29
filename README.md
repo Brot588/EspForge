@@ -2,7 +2,13 @@
 
 **把 ESP32 开发闭环搬进 Android 平板**：在平板上写代码 → 平板自己跑 `idf.py build` 出固件 → USB 烧进板子 → 串口看日志。
 
-> 开发中（v0.1）· GPL-3.0 · 派生自 [CodePad](https://github.com/Brot588/CodePad-Android)
+> **v1.0.0 已发布** → [下载 APK](https://github.com/Brot588/EspForge/releases/latest) · GPL-3.0 · 派生自 [CodePad](https://github.com/Brot588/CodePad-Android)
+
+## 安装
+
+1. 下载 [EspForge-1.0.0-arm64.apk](https://github.com/Brot588/EspForge/releases/latest)（arm64，Android 8.0+）
+2. 首次打开按提示导入 **ESP-IDF 资源包 zip**（约 344 MB，解压后约 1.2 GB；体积太大，不在 APK 里）
+3. 板子插上平板（建议 adb 走无线，USB 口留给板子）→ 串口 → 构建 → 烧录
 
 ## 现在的状态
 
