@@ -982,8 +982,30 @@ private fun BottomDock(c: IdeController, panelHeight: Int) {
                 DockAction(Icons.Filled.Refresh, "复位芯片", enabled = c.serialOpen) { c.serialReset() }
                 DockAction(Icons.Filled.Download, "进入下载模式", enabled = c.serialOpen) { c.serialToBootloader() }
                 DockAction(Icons.Filled.Delete, "清屏", enabled = c.serialOpen) { c.serialJs("CP.term.clear()") }
+            } else if (c.bottomTab == DEBUG_TAB) {
+                DockAction(
+                    Icons.Filled.BugReport,
+                    "开始调试",
+                    tint = if (c.debugActive) Color(0xFFE0B25C) else Muted,
+                    enabled = c.serialOpen,
+                ) { c.startDebug() }
+                DockAction(
+                    Icons.Filled.PlayArrow,
+                    "继续",
+                    enabled = c.debugActive && c.debugPaused,
+                ) { c.debugContinue() }
+                DockAction(
+                    Icons.Filled.SkipNext,
+                    "单步",
+                    enabled = c.debugActive && c.debugPaused,
+                ) { c.debugStepOver() }
+                DockAction(
+                    Icons.Filled.Stop,
+                    "停止调试",
+                    tint = if (c.debugActive) Color(0xFFFF8A80) else Muted,
+                    enabled = c.debugActive,
+                ) { c.debugStop() }
             }
-            // 调试 Tab 的「开始调试」在面板里给说明，不放只会弹提示的图标按钮
         }
         HorizontalDivider(color = Stroke)
         Box(Modifier.fillMaxSize()) {
@@ -1436,20 +1458,6 @@ private fun DebugContent(c: IdeController) {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            DockAction(
-                Icons.Filled.BugReport,
-                "开始调试",
-                tint = if (c.debugActive) Color(0xFFE0B25C) else Muted,
-                enabled = c.serialOpen,
-            ) { c.startDebug() }
-            DockAction(Icons.Filled.PlayArrow, "继续", enabled = c.debugActive && c.debugPaused) { c.debugContinue() }
-            DockAction(Icons.Filled.SkipNext, "单步", enabled = c.debugActive && c.debugPaused) { c.debugStepOver() }
-            DockAction(
-                Icons.Filled.Stop,
-                "停止调试",
-                tint = if (c.debugActive) Color(0xFFFF8A80) else Muted,
-                enabled = c.debugActive,
-            ) { c.debugStop() }
         }
         if (c.boardInfo.isEmpty()) {
             Box(
