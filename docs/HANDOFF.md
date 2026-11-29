@@ -420,3 +420,25 @@ $adb='D:\DSH\toolchain\android\android-sdk\platform-tools\adb.exe'
 
 GPL-3.0（沿用 CodePad）。ESP-IDF、GCC 工具链、CMake、Python 等第三方组件许可见
 `THIRD_PARTY_NOTICES.md`。原始 CodePad 项目：https://github.com/Bro588/CodePad-Android
+
+---
+
+## 九·六、崩溃回溯解码（「调试」面板）
+
+串口里出现 panic 时自动解析成源码行，不需要 gdb：
+
+```
+Guru Meditation Error: Core  0 panic'ed (LoadProhibited). Exception was unhandled.
+Backtrace: 0x42009434:0x3fcebd40 0x4200a1c2:0x3fcebd60
+```
+
+- `run/PanicDecoder.kt`：解析 `Backtrace:`（**每项是 `PC:SP`，只取冒号前的 PC**），
+  调 `xtensa-<chip>-elf-addr2line -f -C -e build/<工程>.elf`，返回 `PanicFrame(addr, func, file, line)`
+- `IdeController.serialWrite()` 逐行嗅探：命中 `Guru Meditation` / `panic'ed` / `assert failed`
+  记原因；命中 `Backtrace:` 就在后台线程符号化
+- 「调试」面板显示帧列表，点任意带源码的帧 → `openFileAt()` 打开文件并 `CP.gotoLine()`
+- 自检入口：`adb shell am start -n com.espforge.ide/.MainActivity --ez panic true`
+  （读 ELF 里 `app_main` 地址 → 造一行合成 Backtrace → 走完整解析链路）
+
+注意：地址必须是**带调试信息**的 ELF，即 `idf.py build` 产出的 `build/<工程>.elf`；
+如果用户清过 `build/` 就会解析不出来（面板会显示 `??`）。
