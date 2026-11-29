@@ -1145,6 +1145,8 @@ class IdeController(private val activity: MainActivity) {
                 }
                 conn = c
                 serialOpen = true
+                serialRxBytes = 0
+                synchronized(pendingSerial) { pendingSerial.reset() }
                 serialLabel = c.name
                 serialInfo = c.name + " · " + serialBaud + " bps"
                 bottomTab = SERIAL_TAB
@@ -1174,10 +1176,7 @@ class IdeController(private val activity: MainActivity) {
         serialThread = Thread({
             while (!serialStop && c.isOpen) {
                 val data = c.read(80)
-                if (data.isNotEmpty()) {
-                    val b64 = Base64.encodeToString(data, Base64.NO_WRAP)
-                    serialJs("CP.term.write('$b64')")
-                }
+                if (data.isNotEmpty()) serialWrite(data)
             }
         }, "serial-reader").also { it.start() }
     }
@@ -1231,8 +1230,51 @@ class IdeController(private val activity: MainActivity) {
     }
 
     fun serialJs(code: String) {
+        ui {
+            try {
+                if (serialReady) serialView?.evaluateJavascript(code, null)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /** 串口收到的字节数（面板上显示，用来确认数据真的在流动） */
+    var serialRxBytes by mutableStateOf(0)
+        private set
+
+    private val pendingSerial = java.io.ByteArrayOutputStream()
+
+    /**
+     * 串口数据 → 面板。WebView 只能在主线程动，而且页面没加载完之前的
+     * 数据不能丢（先攒着，ready 后 flush）。
+     */
+    fun serialWrite(data: ByteArray) {
+        if (data.isEmpty()) return
+        ui {
+            serialRxBytes += data.size
+            if (!serialReady) {
+                synchronized(pendingSerial) { pendingSerial.write(data) }
+                return@ui
+            }
+            val b64 = Base64.encodeToString(data, Base64.NO_WRAP)
+            try {
+                serialView?.evaluateJavascript("CP.term.write('$b64')", null)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /** 串口面板 ready 后把攒下的数据补上 */
+    fun flushPendingSerial() {
+        val pending = synchronized(pendingSerial) {
+            val b = pendingSerial.toByteArray()
+            pendingSerial.reset()
+            b
+        }
+        if (pending.isEmpty()) return
+        val b64 = Base64.encodeToString(pending, Base64.NO_WRAP)
         try {
-            if (serialReady) serialView?.evaluateJavascript(code, null)
+            serialView?.evaluateJavascript("CP.term.write('$b64')", null)
         } catch (_: Throwable) {
         }
     }
@@ -1655,7 +1697,12 @@ class IdeController(private val activity: MainActivity) {
     }
 
     fun termJs(code: String) {
-        terminalView?.evaluateJavascript(code, null)
+        ui {
+            try {
+                terminalView?.evaluateJavascript(code, null)
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     fun ui(block: () -> Unit) {

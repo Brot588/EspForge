@@ -1120,7 +1120,11 @@ private fun SerialContent(c: IdeController) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = if (c.serialOpen) c.serialLabel else "未连接 USB 串口",
+                text = if (c.serialOpen) {
+                    if (c.serialRxBytes > 0) "${c.serialLabel} · ${c.serialRxBytes} B" else c.serialLabel
+                } else {
+                    "未连接 USB 串口"
+                },
                 fontSize = 10.5.sp,
                 color = Muted,
                 maxLines = 1,

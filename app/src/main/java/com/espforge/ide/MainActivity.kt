@@ -85,14 +85,23 @@ class MainActivity : ComponentActivity() {
         //   adb shell am start -n com.espforge.ide/.MainActivity --ez connect true
         if (intent?.getBooleanExtra("connect", false) == true ||
             intent?.getBooleanExtra("flash", false) == true ||
-            intent?.getBooleanExtra("probe", false) == true
+            intent?.getBooleanExtra("probe", false) == true ||
+            intent?.getBooleanExtra("build", false) == true
         ) {
             val wantFlash = intent?.getBooleanExtra("flash", false) == true
             val wantProbe = intent?.getBooleanExtra("probe", false) == true
+            val wantBuild = intent?.getBooleanExtra("build", false) == true
             android.os.Handler(mainLooper).postDelayed({
                 if (wantProbe) {
                     try {
                         controller.probe()
+                    } catch (_: Throwable) {
+                    }
+                    return@postDelayed
+                }
+                if (wantBuild) {
+                    try {
+                        controller.build()
                     } catch (_: Throwable) {
                     }
                     return@postDelayed
@@ -288,6 +297,8 @@ fun createSerialWebView(ctx: Context, c: IdeController): WebView {
                 c.ui {
                     c.serialReady = true
                     c.serialJs("CP.setFontSize(${c.terminalFontSize})")
+                    // 页面加载完：把连接后到现在的数据补上
+                    c.flushPendingSerial()
                 }
             },
             onResize = { _, _ -> },
