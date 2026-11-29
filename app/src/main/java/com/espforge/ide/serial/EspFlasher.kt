@@ -240,8 +240,14 @@ class EspFlasher(
 
     /**
      * 探测板子：芯片身份、安全状态、关键寄存器。只读，不改芯片状态。
+     * 返回可展示的键值对（同时写进日志）。
      */
-    fun probeChip() {
+    fun probeChip(): List<Pair<String, String>> {
+        val out = ArrayList<Pair<String, String>>()
+        fun add(k: String, v: String) {
+            out.add(k to v)
+            log("$k：$v")
+        }
         log("=== 板子探测 ===")
         if (serial.isUsbJtag) {
             log("USB-JTAG 复位进下载模式…")
@@ -251,17 +257,18 @@ class EspFlasher(
         }
         if (!sync(4)) {
             log("! 同步失败：芯片没有进入 ROM 下载模式")
-            return
+            return out
         }
         log("已进入 ROM bootloader")
 
+        add("串口", serial.name)
+        add("原生 USB-JTAG", if (serial.isUsbJtag) "是" else "否（USB-UART 桥）")
         try {
-            log("CHIP_DETECT_MAGIC(0x40001000) = 0x%08X".format(readReg(0x40001000)))
-        } catch (t: Throwable) {
-            log("  读 chip magic 失败：${t.message ?: "?"}")
+            add("UARTDEV_BUF_NO", "0x%X（4 = USB-JTAG）".format(readReg(UARTDEV_BUF_NO)))
+        } catch (_: Throwable) {
         }
         try {
-            log("UART_DATE(0x60000080)        = 0x%08X".format(readReg(0x60000080)))
+            add("CHIP_MAGIC", "0x%08X".format(readReg(0x40001000)))
         } catch (_: Throwable) {
         }
 
@@ -269,19 +276,15 @@ class EspFlasher(
             val (_, data) = commandEx(OP_GET_SECURITY_INFO, ByteArray(0), 5000, respDataLen = 20)
             if (data.size >= 20) {
                 val flags = u32At(data, 0)
-                val cryptCnt = data[4].toInt() and 0xFF
                 val chipId = u32At(data, 12)
                 val apiVer = u32At(data, 16)
-                log("SECURITY_INFO flags=0x%08X chip_id=%d api=%d crypt_cnt=%d".format(flags, chipId, apiVer, cryptCnt))
-                log("  芯片型号：${chipNameOf(chipId)}")
-                log(
-                    "  SECURE_BOOT_EN=%b  SECURE_DOWNLOAD_ENABLE=%b  DIS_USB=%b  SOFT_DIS_JTAG=%b".format(
-                        flags and (1 shl 0) != 0,
-                        flags and (1 shl 2) != 0,
-                        flags and (1 shl 8) != 0,
-                        flags and (1 shl 6) != 0,
-                    )
-                )
+                add("芯片", chipNameOf(chipId))
+                add("芯片 ID", chipId.toString())
+                add("API 版本", apiVer.toString())
+                add("安全启动", if (flags and 1 != 0) "已启用" else "未启用")
+                add("安全下载模式", if (flags and (1 shl 2) != 0) "已启用" else "未启用")
+                add("USB 禁用位", if (flags and (1 shl 8) != 0) "已置位" else "未置位")
+                add("软件关闭 JTAG", if (flags and (1 shl 6) != 0) "是" else "否")
             } else {
                 log("SECURITY_INFO 返回 ${data.size} 字节：${hexOf(data)}")
             }
@@ -289,6 +292,7 @@ class EspFlasher(
             log("安全信息读取失败：${t.message ?: "?"}")
         }
         log("=== 探测结束（未修改芯片） ===")
+        return out
     }
 
     private fun chipNameOf(id: Int): String = when (id) {
