@@ -80,6 +80,37 @@ class MainActivity : ComponentActivity() {
                 }
             }
         })
+        // 调试入口（无 UI 也能跑，方便自动化验证烧录）：
+        //   adb shell am start -n com.espforge.ide/.MainActivity --ez flash true
+        //   adb shell am start -n com.espforge.ide/.MainActivity --ez connect true
+        if (intent?.getBooleanExtra("connect", false) == true ||
+            intent?.getBooleanExtra("flash", false) == true ||
+            intent?.getBooleanExtra("probe", false) == true
+        ) {
+            val wantFlash = intent?.getBooleanExtra("flash", false) == true
+            val wantProbe = intent?.getBooleanExtra("probe", false) == true
+            android.os.Handler(mainLooper).postDelayed({
+                if (wantProbe) {
+                    try {
+                        controller.probe()
+                    } catch (_: Throwable) {
+                    }
+                    return@postDelayed
+                }
+                try {
+                    if (!controller.serialOpen) controller.connectSerial()
+                } catch (_: Throwable) {
+                }
+                if (wantFlash) {
+                    android.os.Handler(mainLooper).postDelayed({
+                        try {
+                            controller.flash()
+                        } catch (_: Throwable) {
+                        }
+                    }, 2500)
+                }
+            }, 2000)
+        }
     }
 
     override fun onDestroy() {

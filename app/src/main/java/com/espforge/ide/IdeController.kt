@@ -582,6 +582,7 @@ class IdeController(private val activity: MainActivity) {
 
     fun chooseChip(id: String) {
         chip = id
+        settingsPrefs.edit().putString("chip", id).apply()
         val cfg = project?.let { projectTarget(it.dir) }
         toast = if (cfg != null && cfg != id) {
             "目标芯片：" + chipLabel(id) + "（下次构建会切换目标并重建 build/）"
@@ -1098,6 +1099,13 @@ class IdeController(private val activity: MainActivity) {
         flashBuf.append(line).append('\n')
         if (flashBuf.length > 200_000) flashBuf.delete(0, flashBuf.length - 150_000)
         flashLog = flashBuf.toString()
+        // 同时落盘：出问题时可以直接 adb 拉下来看完整协议交互
+        try {
+            val f = File(App.ctx.filesDir, "logs/flash.log")
+            f.parentFile?.mkdirs()
+            f.appendText(line + "\n")
+        } catch (_: Throwable) {
+        }
     }
 
     /** 清空烧录日志 */
@@ -1199,11 +1207,20 @@ class IdeController(private val activity: MainActivity) {
 
     fun serialToBootloader() {
         val c = conn ?: return
-        toast = "进入下载模式"
-        try {
-            c.resetIntoBootloader()
-        } catch (_: Throwable) {
-        }
+        toast = if (c.isUsbJtag) "进入下载模式（USB-JTAG）" else "进入下载模式"
+        Thread({
+            try {
+                if (c.isUsbJtag) {
+                    c.usbJtagReset()
+                    // 复位后 USB 会重新枚举，把端口接回来
+                    Thread.sleep(300)
+                    c.reconnect()
+                } else {
+                    c.resetIntoBootloader()
+                }
+            } catch (_: Throwable) {
+            }
+        }, "serial-bootloader").start()
     }
 
     fun changeSerialBaud(baud: Int) {
@@ -1224,6 +1241,44 @@ class IdeController(private val activity: MainActivity) {
      * 烧录：读 build/flasher_args.json，按里面的偏移写进 flash。
      * 等价于 `idf.py -p <port> flash`，只是串口走 UsbManager。
      */
+    /**
+     * 调试用：探测板子（芯片型号、安全状态、关键寄存器），不烧录。
+     */
+    fun probe() {
+        bottomTab = FLASH_TAB
+        showTerminal = true
+        flashBuf.setLength(0)
+        flashLog = ""
+        try {
+            val f = File(App.ctx.filesDir, "logs/flash.log")
+            f.parentFile?.mkdirs()
+            f.writeText("")
+        } catch (_: Throwable) {
+        }
+        flashInfo = "探测板子…"
+        Thread({
+            try {
+                if (!serialOpen) {
+                    ui { connectSerial() }
+                    var i = 0
+                    while (!serialOpen && i < 50) {
+                        Thread.sleep(100)
+                        i++
+                    }
+                }
+                val c = conn ?: throw IllegalStateException("USB 串口没连上")
+                val f = com.espforge.ide.serial.EspFlasher(c, chip) { line -> ui { appendFlash(line) } }
+                f.probeChip()
+                ui { flashInfo = "探测完成" }
+            } catch (t: Throwable) {
+                ui {
+                    appendFlash("! " + (t.message ?: "未知错误"))
+                    flashInfo = "探测失败"
+                }
+            }
+        }, "probe").start()
+    }
+
     fun flash() {
         if (flashing) return
         val p = project ?: run {
@@ -1237,9 +1292,10 @@ class IdeController(private val activity: MainActivity) {
             return
         }
         val c = conn ?: return
+        val probe = com.espforge.ide.serial.EspFlasher(c, chip)
         val images: List<com.espforge.ide.serial.EspFlasher.Image>
         try {
-            images = com.espforge.ide.serial.EspFlasher(c).parseFlasherArgs(p.dir).first
+            images = probe.parseFlasherArgs(p.dir).first
         } catch (t: Throwable) {
             toast = t.message ?: "读取烧录参数失败"
             bottomTab = BUILD_TAB
@@ -1249,17 +1305,27 @@ class IdeController(private val activity: MainActivity) {
             toast = "没有可烧录的固件"
             return
         }
+        // 以固件实际的构建目标为准：idf.py 把 chip 写在 flasher_args.json 里，
+        // 不能依赖界面上选的芯片（App 重启后会回到默认 esp32，命令格式就错了）
+        val targetChip = probe.parseChip(p.dir) ?: chip
         flashing = true
         flashProgress = 0
         flashInfo = "烧录中…"
         flashBuf.setLength(0)
         flashLog = ""
+        try {
+            val f = File(App.ctx.filesDir, "logs/flash.log")
+            f.parentFile?.mkdirs()
+            f.writeText("")
+        } catch (_: Throwable) {
+        }
         bottomTab = FLASH_TAB
         showTerminal = true
         stopSerialReader()
         val wasOpen = serialOpen
         Thread({
-            val flasher = com.espforge.ide.serial.EspFlasher(c) { line -> ui { appendFlash(line) } }
+            val flasher = com.espforge.ide.serial.EspFlasher(c, targetChip) { line -> ui { appendFlash(line) } }
+            ui { appendFlash("目标芯片：$targetChip") }
             try {
                 flasher.flashAll(images, baud = serialBaud, fastBaud = 460800) { name, done, total ->
                     ui {
@@ -1481,6 +1547,7 @@ class IdeController(private val activity: MainActivity) {
         editorTabSize = sp.getInt("tabSize", 4)
         editorWordWrap = sp.getBoolean("wordWrap", false)
         terminalFontSize = sp.getFloat("terminalFont", 12.5f)
+        chip = sp.getString("chip", "esp32") ?: "esp32"
     }
 
     fun applyEditorSettings() {
@@ -1651,6 +1718,7 @@ class IdeController(private val activity: MainActivity) {
 
     // 放到最后：确保所有 Compose 状态属性都已初始化，避免 init 里访问到 null 委托
     init {
+        loadSettings()
         session = newSession()
         val p = Projects.bootstrap()
         switchProject(p, persist = false)

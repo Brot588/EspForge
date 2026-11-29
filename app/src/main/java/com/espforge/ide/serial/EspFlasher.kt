@@ -18,8 +18,13 @@ import java.io.File
  */
 class EspFlasher(
     private val serial: SerialConnection,
+    /** 目标芯片，用来决定命令格式（S3/S2/C3 的 FLASH_BEGIN 多一个加密标志） */
+    private val chip: String = "esp32",
     private val log: (String) -> Unit = {},
 ) {
+
+    /** ESP32 之外的芯片（S2/S3/C3/C6…）ROM 的 FLASH_BEGIN 要 5 个参数 */
+    private val supportsEncryptedFlash: Boolean get() = chip != "esp32"
 
     companion object {
         private const val OP_FLASH_BEGIN = 0x02
@@ -28,6 +33,23 @@ class EspFlasher(
         private const val OP_SYNC = 0x08
         private const val OP_CHANGE_BAUD = 0x0F
         private const val OP_ERASE_FLASH = 0xD0
+        private const val OP_READ_REG = 0x0A
+        private const val OP_WRITE_REG = 0x09
+        private const val OP_GET_SECURITY_INFO = 0x14
+        private const val OP_SPI_ATTACH = 0x0D
+        private const val OP_SPI_SET_PARAMS = 0x0B
+
+        // ---- ESP32-S3 的 RTC_CNTL 寄存器（抄自 esptool targets/esp32s3.py）----
+        // USB-JTAG 模式下 WDT/SWD 不会被自动复位，烧录时会把芯片重启，必须先关掉。
+        private const val RTCCNTL_BASE = 0x60008000
+        private const val RTC_CNTL_WDTCONFIG0_REG = RTCCNTL_BASE + 0x0098
+        private const val RTC_CNTL_WDTWPROTECT_REG = RTCCNTL_BASE + 0x00B0
+        private const val RTC_CNTL_SWD_CONF_REG = RTCCNTL_BASE + 0x00B4
+        private const val RTC_CNTL_SWD_WPROTECT_REG = RTCCNTL_BASE + 0x00B8
+        private const val RTC_CNTL_WDT_WKEY = 0x50D83AA1.toInt()
+        private const val RTC_CNTL_SWD_WKEY = 0x8F1D312A.toInt()
+        private const val RTC_CNTL_SWD_AUTO_FEED_EN = 0x80000000.toInt()
+        private const val UARTDEV_BUF_NO = 0x3FCEF14C.toInt()
 
         private const val SLIP_END = 0xC0
         private const val SLIP_ESC = 0xDB
@@ -105,18 +127,14 @@ class EspFlasher(
 
     // --------------------------------------------------------------- 命令包
 
+    /**
+     * ROM 的数据校验和：初值 ESP_CHECKSUM_MAGIC(0xEF)，**逐字节**异或。
+     * 注意不是按 32 位字、也不是从 0 开始——之前就是这么写错才被芯片回 0x701。
+     */
     private fun checksum(data: ByteArray): Long {
-        var state = 0L
-        var i = 0
-        while (i + 3 < data.size) {
-            val word = (data[i].toLong() and 0xFF) or
-                ((data[i + 1].toLong() and 0xFF) shl 8) or
-                ((data[i + 2].toLong() and 0xFF) shl 16) or
-                ((data[i + 3].toLong() and 0xFF) shl 24)
-            state = state xor word
-            i += 4
-        }
-        return state and 0xFFFFFFFFL
+        var state = 0xEFL
+        for (b in data) state = state xor (b.toLong() and 0xFF)
+        return state and 0xFF
     }
 
     private fun u32(v: Int) = byteArrayOf(
@@ -135,8 +153,24 @@ class EspFlasher(
     /**
      * 发一条命令并等响应。返回响应里的 payload（前 2 字节是状态，已校验）。
      */
-    private fun command(op: Int, data: ByteArray = ByteArray(0), timeoutMs: Int = 5000): ByteArray {
-        val chk = checksum(data)
+    private fun command(
+        op: Int,
+        data: ByteArray = ByteArray(0),
+        timeoutMs: Int = 5000,
+        /** 包头里的 checksum 字段：esptool 只有 FLASH_DATA 填真校验和，其余一律 0 */
+        checksumOverride: Long = 0L,
+    ): ByteArray = commandEx(op, data, timeoutMs, checksumOverride).second
+
+    /** 同 command，但把包头里的 val 字段也返回（READ_REG 的返回值就放在那里） */
+    private fun commandEx(
+        op: Int,
+        data: ByteArray = ByteArray(0),
+        timeoutMs: Int = 5000,
+        checksumOverride: Long = 0L,
+        /** 响应里数据部分的长度；>0 时状态字节跟在数据后面（esptool 的 resp_data_len） */
+        respDataLen: Int = 0,
+    ): Pair<Long, ByteArray> {
+        val chk = checksumOverride
         val header = byteArrayOf(
             0x00,
             op.toByte(),
@@ -148,24 +182,169 @@ class EspFlasher(
             ((chk shr 24) and 0xFF).toByte(),
         )
         val packet = slipEncode(concat(header, data))
+        log("→ cmd 0x%02X，参数 %d 字节".format(op, data.size))
         if (serial.write(packet) < 0) throw FlashError("串口写入失败")
 
-        val frame = slipDecode(readFrame(timeoutMs))
-        if (frame.size < 8) throw FlashError("响应太短（${frame.size} 字节）")
-        val dir = frame[0].toInt() and 0xFF
-        val respOp = frame[1].toInt() and 0xFF
+        // ROM 有时会把上一条命令的响应（比如 SYNC 的回包）留在缓冲里，
+        // 所以这里按 esptool 的做法：丢弃不匹配的帧继续等，直到超时。
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var frame: ByteArray
+        while (true) {
+            val remain = (deadline - System.currentTimeMillis()).toInt()
+            if (remain <= 0) throw FlashError("等待芯片响应超时（命令 0x%02X）".format(op))
+            val f = try {
+                slipDecode(readFrame(remain))
+            } catch (e: FlashError) {
+                throw FlashError("等待芯片响应超时（命令 0x%02X，已发出 %d 字节）".format(op, data.size))
+            }
+            if (f.size < 8) {
+                log("← 帧太短：${f.size} 字节")
+                continue
+            }
+            val dir = f[0].toInt() and 0xFF
+            val respOp = f[1].toInt() and 0xFF
+            val len = (f[2].toInt() and 0xFF) or ((f[3].toInt() and 0xFF) shl 8)
+            val val4 = (f[4].toLong() and 0xFF) or ((f[5].toLong() and 0xFF) shl 8) or
+                ((f[6].toLong() and 0xFF) shl 16) or ((f[7].toLong() and 0xFF) shl 24)
+            log("← dir=0x%02X op=0x%02X len=%d val=0x%08X".format(dir, respOp, len, val4))
+            if (dir != 0x01 || respOp != op) continue
+            frame = f
+            break
+        }
         val size = (frame[2].toInt() and 0xFF) or ((frame[3].toInt() and 0xFF) shl 8)
-        if (dir != 0x01) throw FlashError("响应方向字节不对：0x%02X".format(dir))
-        if (respOp != op) throw FlashError("响应命令不匹配：期望 0x%02X，收到 0x%02X".format(op, respOp))
-        if (size <= 0) return ByteArray(0)
+        val hdrVal = (frame[4].toLong() and 0xFF) or ((frame[5].toLong() and 0xFF) shl 8) or
+            ((frame[6].toLong() and 0xFF) shl 16) or ((frame[7].toLong() and 0xFF) shl 24)
+        if (size <= 0) {
+            if (hdrVal != 0L) throw FlashError("芯片返回错误 0x%X（命令 0x%02X）".format(hdrVal, op))
+            return hdrVal to ByteArray(0)
+        }
         if (frame.size < 8 + size) throw FlashError("响应长度不足")
         val payload = frame.copyOfRange(8, 8 + size)
+        if (respDataLen > 0) {
+            // 数据在前、状态字节在后
+            if (payload.size >= respDataLen + 2) {
+                val st = (payload[respDataLen].toInt() and 0xFF) or
+                    ((payload[respDataLen + 1].toInt() and 0xFF) shl 8)
+                if (st != 0) throw FlashError("芯片返回错误状态 0x%02X（命令 0x%02X）".format(st, op))
+                return hdrVal to payload.copyOfRange(0, respDataLen)
+            }
+            return hdrVal to payload
+        }
         if (payload.size >= 2) {
             val status = (payload[0].toInt() and 0xFF) or ((payload[1].toInt() and 0xFF) shl 8)
             if (status != 0) throw FlashError("芯片返回错误状态 0x%02X（命令 0x%02X）".format(status, op))
-            return payload.copyOfRange(2, payload.size)
+            return hdrVal to payload.copyOfRange(2, payload.size)
         }
-        return payload
+        return hdrVal to payload
+    }
+
+    /**
+     * 探测板子：芯片身份、安全状态、关键寄存器。只读，不改芯片状态。
+     */
+    fun probeChip() {
+        log("=== 板子探测 ===")
+        if (serial.isUsbJtag) {
+            log("USB-JTAG 复位进下载模式…")
+            serial.usbJtagReset()
+        } else {
+            serial.resetIntoBootloader()
+        }
+        if (!sync(4)) {
+            log("! 同步失败：芯片没有进入 ROM 下载模式")
+            return
+        }
+        log("已进入 ROM bootloader")
+
+        try {
+            log("CHIP_DETECT_MAGIC(0x40001000) = 0x%08X".format(readReg(0x40001000)))
+        } catch (t: Throwable) {
+            log("  读 chip magic 失败：${t.message ?: "?"}")
+        }
+        try {
+            log("UART_DATE(0x60000080)        = 0x%08X".format(readReg(0x60000080)))
+        } catch (_: Throwable) {
+        }
+
+        try {
+            val (_, data) = commandEx(OP_GET_SECURITY_INFO, ByteArray(0), 5000, respDataLen = 20)
+            if (data.size >= 20) {
+                val flags = u32At(data, 0)
+                val cryptCnt = data[4].toInt() and 0xFF
+                val chipId = u32At(data, 12)
+                val apiVer = u32At(data, 16)
+                log("SECURITY_INFO flags=0x%08X chip_id=%d api=%d crypt_cnt=%d".format(flags, chipId, apiVer, cryptCnt))
+                log("  芯片型号：${chipNameOf(chipId)}")
+                log(
+                    "  SECURE_BOOT_EN=%b  SECURE_DOWNLOAD_ENABLE=%b  DIS_USB=%b  SOFT_DIS_JTAG=%b".format(
+                        flags and (1 shl 0) != 0,
+                        flags and (1 shl 2) != 0,
+                        flags and (1 shl 8) != 0,
+                        flags and (1 shl 6) != 0,
+                    )
+                )
+            } else {
+                log("SECURITY_INFO 返回 ${data.size} 字节：${hexOf(data)}")
+            }
+        } catch (t: Throwable) {
+            log("安全信息读取失败：${t.message ?: "?"}")
+        }
+        log("=== 探测结束（未修改芯片） ===")
+    }
+
+    private fun chipNameOf(id: Int): String = when (id) {
+        0 -> "ESP32"
+        2 -> "ESP32-S2"
+        5 -> "ESP32-C3"
+        9 -> "ESP32-S3"
+        12 -> "ESP32-C2"
+        13 -> "ESP32-C6"
+        16 -> "ESP32-H2"
+        18 -> "ESP32-P4"
+        20 -> "ESP32-C61"
+        23 -> "ESP32-C5"
+        else -> "未知（chip_id=$id）"
+    }
+
+    private fun u32At(b: ByteArray, off: Int): Int {
+        if (b.size < off + 4) return 0
+        return (b[off].toInt() and 0xFF) or ((b[off + 1].toInt() and 0xFF) shl 8) or
+            ((b[off + 2].toInt() and 0xFF) shl 16) or ((b[off + 3].toInt() and 0xFF) shl 24)
+    }
+
+    private fun hexOf(b: ByteArray): String =
+        b.joinToString("") { "%02X".format(it.toInt() and 0xFF) }
+
+    // ------------------------------------------------------- 寄存器读写/看门狗
+
+    private fun readReg(addr: Int): Int {
+        val (v, payload) = commandEx(OP_READ_REG, u32(addr), 5000)
+        if (v != 0L) return v.toInt()
+        if (payload.size >= 4) {
+            return (payload[0].toInt() and 0xFF) or ((payload[1].toInt() and 0xFF) shl 8) or
+                ((payload[2].toInt() and 0xFF) shl 16) or ((payload[3].toInt() and 0xFF) shl 24)
+        }
+        return 0
+    }
+
+    private fun writeReg(addr: Int, value: Int, mask: Int = -1, delayUs: Int = 0) {
+        command(OP_WRITE_REG, concat(u32(addr), u32(value), u32(mask), u32(delayUs)), 5000)
+    }
+
+    /**
+     * USB-JTAG 下 WDT/SWD 不会被自动复位，FLASH_BEGIN 开始擦除时会把芯片重启
+     * （表现就是无回包、之后 sync 也不响应）。这里照 esp32s3.py 的
+     * disable_watchdogs() 关掉它们。
+     */
+    private fun disableWatchdogs() {
+        writeReg(RTC_CNTL_WDTWPROTECT_REG, RTC_CNTL_WDT_WKEY)
+        writeReg(RTC_CNTL_WDTCONFIG0_REG, 0)
+        writeReg(RTC_CNTL_WDTWPROTECT_REG, 0)
+
+        writeReg(RTC_CNTL_SWD_WPROTECT_REG, RTC_CNTL_SWD_WKEY)
+        val swd = readReg(RTC_CNTL_SWD_CONF_REG)
+        log("  SWD_CONF=0x%08X".format(swd))
+        writeReg(RTC_CNTL_SWD_CONF_REG, swd or RTC_CNTL_SWD_AUTO_FEED_EN)
+        writeReg(RTC_CNTL_SWD_WPROTECT_REG, 0)
     }
 
     // ---------------------------------------------------------------- 握手
@@ -176,9 +355,21 @@ class EspFlasher(
         repeat(attempts) { i ->
             try {
                 log(if (i == 0) "同步芯片…" else "重试同步（${i + 1}/$attempts）…")
-                serial.write(slipEncode(concat(byteArrayOf(0x00, OP_SYNC.toByte(), 0, 0, 0, 0, 0, 0), payload)))
+                // SYNC 包：包头 len=36、chk=0，与 esptool 的 _sync_packet 一致
+                val syncHdr = byteArrayOf(
+                    0x00, OP_SYNC.toByte(), payload.size.toByte(), (payload.size shr 8).toByte(),
+                    0, 0, 0, 0,
+                )
+                serial.write(slipEncode(concat(syncHdr, payload)))
                 val frame = slipDecode(readFrame(3000))
-                if (frame.size >= 2 && (frame[1].toInt() and 0xFF) == OP_SYNC) return true
+                if (frame.size >= 2) {
+                    log("← SYNC 回包 ${frame.size} 字节，op=0x%02X".format(frame[1].toInt() and 0xFF))
+                }
+                if (frame.size >= 2 && (frame[1].toInt() and 0xFF) == OP_SYNC) {
+                    // ROM 可能回了多帧 SYNC，清掉残留，别污染下一条命令
+                    serial.drain()
+                    return true
+                }
             } catch (_: Throwable) {
             }
         }
@@ -219,15 +410,46 @@ class EspFlasher(
 
     private fun flashBegin(offset: Int, size: Int) {
         val blocks = (size + BLOCK - 1) / BLOCK
-        val eraseSize = (size + 0xFFF) and 0xFFF.inv()
-        command(OP_FLASH_BEGIN, concat(u32(eraseSize), u32(blocks), u32(BLOCK), u32(offset)), 15000)
+        fun payload(erase: Int, withFlag: Boolean): ByteArray {
+            var p = concat(u32(erase), u32(blocks), u32(BLOCK), u32(offset))
+            // S2/S3/C3/C6 的 ROM 要求第 5 个字：是否加密写入（0 = 不加密）
+            if (withFlag) p = concat(p, u32(0))
+            return p
+        }
+        // esptool 的 get_erase_size 直接返回文件长度（不做 4K 对齐）。
+        // 不同芯片/ROM 对参数个数和 erase_size 的容忍度不一样，这里依次试，
+        // 每次失败后都发一次 SYNC 探测芯片是否还活着，把结论写进日志。
+        val attempts = listOf(
+            Triple(size, true, "5 参数 + erase=文件长度"),
+            Triple(size, false, "4 参数 + erase=文件长度"),
+            Triple((size + 0xFFF) and 0xFFF.inv(), true, "5 参数 + 4K 对齐"),
+        )
+        var last: Throwable? = null
+        for ((erase, flag, desc) in attempts) {
+            try {
+                log("FLASH_BEGIN（$desc，erase=$erase，blocks=$blocks）")
+                command(OP_FLASH_BEGIN, payload(erase, flag), 20000)
+                return
+            } catch (t: Throwable) {
+                last = t
+                log("  ↳ 失败：${t.message ?: "?"}")
+                val alive = sync(2)
+                log(if (alive) "  芯片仍在响应（命令参数问题）" else "  芯片已无响应（复位/掉电/卡死）")
+                if (!alive && serial.isUsbJtag) {
+                    log("  重新进入下载模式再试…")
+                    serial.usbJtagReset()
+                    sync(3)
+                }
+            }
+        }
+        throw FlashError("FLASH_BEGIN 全部参数组合都失败：${last?.message ?: "?"}")
     }
 
     private fun flashData(seq: Int, chunk: ByteArray) {
-        // 16 字节块头：序号 + 3 个保留 0
-        val header = concat(u32(seq), u32(0), u32(0), u32(0))
-        val payload = concat(header, chunk)
-        command(OP_FLASH_DATA, payload, 15000)
+        // esptool: struct.pack("<IIII", len(data), seq, 0, 0) + data
+        // 注意第一个字是**本块长度**，不是序号；校验和只覆盖数据本身（不含这个头）
+        val header = concat(u32(chunk.size), u32(seq), u32(0), u32(0))
+        command(OP_FLASH_DATA, concat(header, chunk), 20000, checksumOverride = checksum(chunk))
     }
 
     private fun flashEnd(reboot: Boolean) {
@@ -247,9 +469,8 @@ class EspFlasher(
         while (pos < total) {
             val n = minOf(BLOCK, total - pos)
             val chunk = data.copyOfRange(pos, pos + n)
-            // 最后一块不满要补齐，芯片按块校验
-            val full = if (n < BLOCK) chunk + ByteArray(BLOCK - n) { 0xFF.toByte() } else chunk
-            flashData(seq, full)
+            // 和 esptool 一致：最后一块按实际长度发，不补齐
+            flashData(seq, chunk)
             seq++
             pos += n
             onProgress(pos, total)
@@ -259,6 +480,20 @@ class EspFlasher(
     // ----------------------------------------------------------- 上层入口
 
     data class Image(val offset: Int, val file: File)
+
+    /** 读 flasher_args.json 里记录的目标芯片（idf.py 写的 extra_esptool_args.chip） */
+    fun parseChip(projectDir: File): String? {
+        val f = File(projectDir, "build/flasher_args.json")
+        if (!f.isFile) return null
+        return try {
+            JSONObject(f.readText())
+                .optJSONObject("extra_esptool_args")
+                ?.optString("chip")
+                ?.takeIf { it.isNotBlank() }
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
     /** 解析 idf.py 生成的 build/flasher_args.json */
     fun parseFlasherArgs(projectDir: File): Pair<List<Image>, Map<String, String>> {
@@ -305,11 +540,70 @@ class EspFlasher(
         val totalBytes = images.sumOf { it.file.length().toInt() }
         log("共 ${images.size} 个文件，$totalBytes 字节")
 
-        serial.resetIntoBootloader()
-        if (!sync()) throw FlashError("芯片没有响应。检查：板子是否进了下载模式、USB 线是否只供电、串口芯片驱动是否匹配")
+        // 复位进 ROM bootloader：原生 USB-JTAG 和 USB-UART 桥的时序不一样
+        if (serial.isUsbJtag) {
+            log("检测到原生 USB-Serial/JTAG，用 USB-JTAG 复位时序")
+            serial.usbJtagReset()
+        } else {
+            serial.resetIntoBootloader()
+        }
+        var ok = sync(if (serial.isUsbJtag) 4 else 7)
+        if (!ok && serial.isUsbJtag) {
+            // USB-JTAG 复位会让芯片重新枚举，原来的端口就失效了
+            log("端口可能随芯片复位重新枚举，重连串口…")
+            if (serial.reconnect()) ok = sync(7)
+        }
+        if (!ok) {
+            throw FlashError(
+                if (serial.isUsbJtag) {
+                    "芯片没有响应：按住板子上的 BOOT 键点一下 RST（或拔插一次 USB）再点烧录"
+                } else {
+                    "芯片没有响应。检查：板子是否进了下载模式、USB 线是否只供电、串口芯片驱动是否匹配"
+                }
+            )
+        }
         log("已进入 ROM bootloader")
 
-        if (fastBaud > baud) {
+        // USB-JTAG 下看门狗不会自动复位，不关掉的话 FLASH_BEGIN 擦除时芯片会被 WDT 重启
+        if (serial.isUsbJtag && chip == "esp32s3") {
+            try {
+                log("UARTDEV_BUF_NO=0x%X（4 表示 USB-JTAG）".format(readReg(UARTDEV_BUF_NO)))
+            } catch (_: Throwable) {
+            }
+            log("关闭 RTC/SWD 看门狗…")
+            try {
+                disableWatchdogs()
+                log("看门狗已关闭")
+            } catch (t: Throwable) {
+                log("看门狗关闭失败：${t.message ?: "?"}（继续尝试烧录）")
+            }
+        }
+
+        // ROM 必须先打开 SPI Flash 引脚并告知参数，否则 FLASH_BEGIN 会被直接无视
+        // （esptool --no-stub 打印的 "Enabling default SPI flash mode..." / "Configuring flash size..."）
+        try {
+            val needBytes = images.maxOfOrNull { it.offset + it.file.length().toInt() } ?: 0
+            val flashSize = maxOf(4 * 1024 * 1024, ((needBytes + 0xFFFFF) / 0x100000) * 0x100000)
+            log("配置 SPI Flash 参数（total_size=$flashSize）…")
+            // SPI_ATTACH：hspi_arg=0，非 stub 时再补 4 字节 legacy 参数
+            command(OP_SPI_ATTACH, concat(u32(0), byteArrayOf(0, 0, 0, 0)), 5000)
+            // SPI_SET_PARAMS：fl_id/total_size/block/sector/page/status_mask
+            command(
+                OP_SPI_SET_PARAMS,
+                concat(
+                    u32(0), u32(flashSize), u32(64 * 1024), u32(4 * 1024), u32(256), u32(0xFFFF),
+                ),
+                5000,
+            )
+            log("SPI 参数已设置")
+        } catch (t: Throwable) {
+            log("SPI 参数设置失败：${t.message ?: "?"}（继续尝试）")
+        }
+
+        // 原生 USB 的速率由 USB 决定，CHANGE_BAUD 在 S3/S2/C3 的 ROM 里也不支持
+        if (serial.isUsbJtag) {
+            log("原生 USB 不需要切波特率，保持 $baud")
+        } else if (fastBaud > baud) {
             if (changeBaud(fastBaud, baud)) log("当前波特率 $fastBaud") else log("继续用 $baud")
         }
 

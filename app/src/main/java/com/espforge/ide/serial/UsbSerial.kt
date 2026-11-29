@@ -30,6 +30,12 @@ object UsbSerial {
         val device: UsbDevice get() = driver.device
         val port: UsbSerialPort get() = driver.ports[portIndex]
 
+        /**
+         * ESP32-S3/S2/C3 的原生 USB-Serial/JTAG。
+         * esptool 用 PID 0x1001 判断（VID 0x303A）。
+         */
+        val isUsbJtag: Boolean get() = device.productId == 0x1001
+
         fun label(): String {
             val vid = device.vendorId
             val pid = device.productId
@@ -96,14 +102,18 @@ object UsbSerial {
  */
 class SerialConnection(
     private val ctx: Context,
-    private val info: UsbSerial.PortInfo,
+    private var info: UsbSerial.PortInfo,
 ) {
 
     private var port: UsbSerialPort? = null
     private var baud = 115200
+    private var dtrState = false
 
     val isOpen: Boolean get() = port?.isOpen == true
     val name: String get() = info.label()
+
+    /** 是不是原生 USB-Serial/JTAG（决定复位时序和要不要切波特率） */
+    val isUsbJtag: Boolean get() = info.isUsbJtag
 
     @Synchronized
     fun open(baudRate: Int = 115200): Boolean {
@@ -147,6 +157,7 @@ class SerialConnection(
     fun currentBaud(): Int = baud
 
     fun setDtr(on: Boolean) {
+        dtrState = on
         try {
             port?.dtr = on
         } catch (_: Throwable) {
@@ -156,6 +167,9 @@ class SerialConnection(
     fun setRts(on: Boolean) {
         try {
             port?.rts = on
+            // esptool 的小动作：发完 RTS 再回写一次 DTR，确保 SET_CONTROL_LINE_STATE
+            // 带上最新的 RTS（某些驱动只在 DTR 变化时才下发）
+            port?.dtr = dtrState
         } catch (_: Throwable) {
         }
     }
@@ -218,6 +232,61 @@ class SerialConnection(
         setDtr(false)
         Thread.sleep(50)
         drain()
+    }
+
+    /**
+     * 原生 USB-Serial/JTAG 的复位时序，和 esptool 的 USBJTAGSerialReset 逐行对齐：
+     *   RTS/DTR 都为低 → DTR 拉低(IO0) → RTS 拉低(EN，复位) → 再发一次 RTS → 都释放
+     * 经典 DTR/RTS 时序在这类芯片上不会进下载模式。
+     */
+    fun usbJtagReset() {
+        setRts(false)
+        setDtr(false) // Idle
+        Thread.sleep(100)
+        setDtr(true) // IO0 拉低
+        setRts(false)
+        Thread.sleep(100)
+        setRts(true) // EN 拉低 → 复位
+        setDtr(false)
+        setRts(true) // 再发一次，确保控制线状态被下发
+        Thread.sleep(100)
+        setDtr(false)
+        setRts(false) // 出复位
+        Thread.sleep(200)
+        drain()
+    }
+
+    /**
+     * 芯片复位后 USB 会重新枚举，原来的 fd 就废了。
+     * 这里重新枚举同名设备、必要时重新申请权限、再打开。
+     */
+    fun reconnect(timeoutMs: Int = 8000): Boolean {
+        val vid = info.device.vendorId
+        val pid = info.device.productId
+        close()
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val all = UsbSerial.list(ctx)
+            val target = all.firstOrNull {
+                it.device.vendorId == vid && it.device.productId == pid && it.portIndex == info.portIndex
+            } ?: all.firstOrNull { it.device.vendorId == vid && it.device.productId == pid }
+            if (target != null) {
+                var granted = false
+                var decided = false
+                UsbSerial.requestPermission(ctx, target.device) { ok ->
+                    granted = ok
+                    decided = true
+                }
+                val permDeadline = System.currentTimeMillis() + 2500
+                while (!decided && System.currentTimeMillis() < permDeadline) Thread.sleep(50)
+                if (granted) {
+                    info = target
+                    if (open(baud)) return true
+                }
+            }
+            Thread.sleep(150)
+        }
+        return false
     }
 
     /** 硬复位，让芯片跑 flash 里的固件 */
