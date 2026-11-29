@@ -326,10 +326,61 @@ docs/DESIGN.md        设计说明（为什么不用 proot/patchelf/JTAG 等）
 
 ---
 
+## 九·五、USB-JTAG 烧录（ESP32-S3 原生 USB）——踩过的坑
+
+这块开发板：**ESP32-S3 (QFN56) rev v0.2**、**16MB Flash**（厂商 `0x68` / 器件 `0x4018`）、
+8MB PSRAM、40MHz 晶振、MAC `90:70:69:f8:d8:1c`、USB-Serial/JTAG（VID `0x303A` PID `0x1001`）。
+
+ROM 直连烧录的**完整顺序**（对着设备里 esptool 4.14 源码逐条核对过）：
+
+| 步骤 | 命令 | 易错点 |
+|---|---|---|
+| 1 | USB-JTAG 复位 | 不能用经典 DTR/RTS 时序，要用 `USBJTAGSerialReset`；复位后 USB 会重枚举，端口要重开 |
+| 2 | `SYNC (0x08)` | 包头 len 填实际长度、chk=0 |
+| 3 | 关看门狗 | S3 在 USB-JTAG 下 WDT/SWD 不会被复位，不关的话擦除时芯片被重启（现象：命令无回包、之后 sync 也不响应）。寄存器见 `esp32s3.py: disable_watchdogs()` |
+| 4 | **`SPI_ATTACH (0x0D)`** | 8 字节：`u32(0) + 4×0`（非 stub 时的 legacy 参数） |
+| 5 | **`SPI_SET_PARAMS (0x0B)`** | 24 字节：`fl_id, total_size, 64K, 4K, 256, 0xFFFF`。**漏了 4/5 两步，`FLASH_BEGIN` 会被 ROM 直接无视**（不报错、不回复） |
+| 6 | `FLASH_BEGIN (0x02)` | S2/S3/C3/C6 的 ROM 要 **5 个参数**（第 5 个是加密标志）；4 个参数会回 `0x0501`（`ROM_INVALID_RECV_MSG`）。`erase_size` 用文件长度，不做 4K 对齐 |
+| 7 | `FLASH_DATA (0x03)` | 头是 `(本块长度, 序号, 0, 0)`；**校验和初值 `0xEF`、逐字节异或**（`ESP_CHECKSUM_MAGIC`），只覆盖数据块、不含 16 字节头。算错会被回 `0x701` |
+| 8 | `FLASH_END (0x04)` | `u32(0)` = 烧完重启 |
+| — | 不切波特率 | `CHANGE_BAUD` 只对 stub 或 ESP32 有效，S3 ROM 不支持 |
+
+另外：**除 `FLASH_DATA` 外，所有命令包头里的 checksum 字段一律填 0**（`SYNC` 包头本来就是全 0，
+所以它最早能通；`FLASH_BEGIN` 带非 0 校验和时 ROM 会装死）。
+
+### 调试入口（无 UI 也能跑）
+
+```powershell
+$adb shell am start -n com.espforge.ide/.MainActivity --ez probe true   # 只探测芯片，不写 flash
+$adb shell am start -n com.espforge.ide/.MainActivity --ez flash true   # 连串口 + 烧录
+$adb shell am start -n com.espforge.ide/.MainActivity --ez connect true # 只连串口
+```
+
+烧录/探测的完整协议交互会同时写进 `files/logs/flash.log`：
+
+```powershell
+$adb shell "run-as com.espforge.ide cat files/logs/flash.log"
+```
+
+日志里每条命令都有 `→ cmd 0x02，参数 20 字节` 和 `← dir=0x01 op=0x02 len=4 val=0x...`，
+排查协议问题时先看这个，不要靠截图猜。
+
+### 电脑侧对照（板子插电脑时）
+
+```powershell
+$py -m esptool -p COM7 flash-id                      # 芯片型号/MAC/Flash（走 stub）
+$py -m esptool -p COM7 --no-stub flash-id            # ROM 直连能不能通
+$py -m esptool -p COM7 --no-stub --chip esp32s3 write-flash --flash-size 16MB 0x0 bootloader.bin ...
+```
+
+`--no-stub` 能烧通，说明板子和 ROM 都没问题，App 里烧不了就是上面表格里某一步没对齐。
+
+---
+
 ## 十、下一步
 
-1. **烧录**：`build/blink.bin` 已经有了，用 `build/flasher_args.json` + `EspFlasher` 真机烧一次
-   （需要把 ESP32 板子插到平板；插上后 adb 得走无线）
+1. **烧录**：App 侧已补齐 `SPI_ATTACH` / `SPI_SET_PARAMS` / 关看门狗 / 5 参数 `FLASH_BEGIN`，
+   待真机复验（板子插平板、adb 走无线）
 2. **串口面板**：`createSerialWebView` 的 AssetLoader 已补（以前会白屏），真机确认能出日志
 3. gdbstub 断点调试（复用 `GdbClient` + `DwarfInfo`）
 4. 资源包重新打包：把第四节的修补预先打进 zip（App 侧仍会幂等检查，双保险）
