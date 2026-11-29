@@ -14,7 +14,7 @@
 | 终端 | ✅ | 真 PTY（`forkpty`），vim/top/python 都能跑 |
 | 虚拟键盘 | ✅ | 终端里键盘不挡终端；编辑/搜索时不挤压编辑区 |
 | USB 烧录 | ✅ | `serial/EspFlasher.kt` 自己实现 esptool 协议；ESP32-S3 原生 USB-JTAG 真机烧通（252 块 / 257 KB / 0 错误） |
-| 串口监视 | ⚠️ | UsbManager + usb-serial-for-android，**待真机验证** |
+| 串口监视 | ✅ | UsbManager + usb-serial-for-android；ESP32-S3 原生 USB-JTAG 真机跑通，实时日志 + RX 字节计数 |
 | gdbstub 断点调试 | 🚧 | `run/GdbClient.kt` + `run/DwarfInfo.kt` 已就绪，差接线 |
 
 ## 截图
@@ -99,7 +99,7 @@ docs/HANDOFF.md       ★ 交接文档：现状、修补清单、环境变量、
 - [x] 平板本地完整构建（glibc 垫片 + seccomp 修补）
 - [x] 终端（PTY）与键盘交互
 - [x] USB 烧录真机验证（`EspFlasher`，ESP32-S3 原生 USB-JTAG）
-- [ ] 串口监视真机验证
+- [x] 串口监视真机验证（ESP32-S3 原生 USB，`tick` 日志实时滚动）
 - [ ] 串口 gdbstub 断点调试
 - [ ] 把修补预先打进资源包 zip（双保险）
 
