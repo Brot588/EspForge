@@ -1415,100 +1415,87 @@ private fun SmallAction(label: String, onClick: () -> Unit) {
         Text(label, fontSize = 12.sp, color = Color(0xFF9AA4B2))
     }
 }
+
+/** 带文字的窄按钮（面板头部用，能放两三个汉字） */
+@Composable
+private fun SmallTextAction(label: String, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .height(24.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 7.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, fontSize = 11.sp, color = Color(0xFF9AA4B2), maxLines = 1)
+    }
+}
 @Composable
 private fun DebugContent(c: IdeController) {
-    if (!c.debugActive) {
-        Box(
-            Modifier.fillMaxSize().background(Color(0xFF141821)),
-            contentAlignment = Alignment.Center,
+    Column(Modifier.fillMaxSize().background(Color(0xFF141821))) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .height(26.dp)
+                .background(Panel)
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                if (c.serialOpen) c.serialLabel else "未连接 USB 串口",
+                fontSize = 10.5.sp,
+                color = Muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            SmallTextAction("探测") { c.probe() }
+            Spacer(Modifier.width(4.dp))
+            SmallTextAction("复位") { c.serialReset() }
+            Spacer(Modifier.width(4.dp))
+            SmallTextAction("下载模式") { c.serialToBootloader() }
+        }
+        if (c.boardInfo.isEmpty()) {
+            Box(
+                Modifier.fillMaxWidth().weight(1f),
+                contentAlignment = Alignment.Center,
+            ) {
                 Text(
-                    "调试还没接入",
-                    fontSize = 12.sp,
-                    color = Color(0xFFC2C9D6),
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "下一步做串口 gdbstub（run/GdbClient.kt + run/DwarfInfo.kt 已经写好，差接线）",
+                    "点右上「探测」读芯片型号 / Flash / 安全状态",
                     fontSize = 11.sp,
                     color = Muted,
                 )
             }
-        }
-        return
-    }
-    if (!c.debugPaused) {
-        Box(
-            Modifier.fillMaxSize().background(Color(0xFF141821)),
-            contentAlignment = Alignment.Center,
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("正在准备调试…", fontSize = 12.sp, color = Color(0xFFC2C9D6))
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    if (c.debugPrep.isBlank()) c.debugReason else c.debugPrep,
-                    fontSize = 11.sp,
-                    color = Color(0xFF82AAFF),
-                    fontFamily = FontFamily.Monospace,
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "首次调试需要解压工具链（约 230MB），几十秒内完成",
-                    fontSize = 10.sp,
-                    color = Muted,
-                )
-            }
-        }
-        return
-    }
-
-    Row(Modifier.fillMaxSize().background(Color(0xFF141821))) {
-        Column(Modifier.weight(1f).fillMaxHeight().padding(horizontal = 8.dp, vertical = 6.dp)) {
-            Text("变量", fontSize = 10.sp, color = Muted, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(4.dp))
-            LazyColumn {
-                items(c.debugVars) { pair ->
-                    Row {
+        } else {
+            LazyColumn(
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+            ) {
+                items(c.boardInfo) { pair ->
+                    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
                         Text(
                             pair.first,
                             fontSize = 11.sp,
-                            color = Color(0xFF82AAFF),
-                            fontFamily = FontFamily.Monospace,
+                            color = Muted,
+                            modifier = Modifier.width(112.dp),
                         )
-                        Text(" = ", fontSize = 11.sp, color = Muted)
                         Text(
                             pair.second,
                             fontSize = 11.sp,
                             color = Color(0xFFC2C9D6),
                             fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
                         )
-                        if (pair.second.trim().matches(Regex("^-?\\d{7,}$"))) {
-                            Text("(可能未初始化) ", fontSize = 9.sp, color = Color(0xFF6B7280))
-                        }
                     }
                 }
             }
         }
-        Box(Modifier.width(1.dp).fillMaxHeight().background(Stroke))
-        Column(Modifier.weight(1f).fillMaxHeight().padding(horizontal = 8.dp, vertical = 6.dp)) {
-            Text("调用栈", fontSize = 10.sp, color = Muted, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(4.dp))
-            LazyColumn {
-                items(c.debugStack) { frame ->
-                    Text(
-                        frame,
-                        fontSize = 11.sp,
-                        color = Color(0xFFC2C9D6),
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
+        Text(
+            "源码级断点调试需要 OpenOCD + JTAG 协议栈，Android 上暂不可用；这里提供芯片身份和常用操作。",
+            fontSize = 10.sp,
+            color = Muted,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+        )
     }
 }
 

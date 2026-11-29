@@ -86,12 +86,30 @@ class MainActivity : ComponentActivity() {
         if (intent?.getBooleanExtra("connect", false) == true ||
             intent?.getBooleanExtra("flash", false) == true ||
             intent?.getBooleanExtra("probe", false) == true ||
-            intent?.getBooleanExtra("build", false) == true
+            intent?.getBooleanExtra("build", false) == true ||
+            intent?.getBooleanExtra("jtag", false) == true ||
+            intent?.getBooleanExtra("bb", false) == true
         ) {
             val wantFlash = intent?.getBooleanExtra("flash", false) == true
             val wantProbe = intent?.getBooleanExtra("probe", false) == true
             val wantBuild = intent?.getBooleanExtra("build", false) == true
+            val wantJtag = intent?.getBooleanExtra("jtag", false) == true
+            val wantBb = intent?.getBooleanExtra("bb", false) == true
             android.os.Handler(mainLooper).postDelayed({
+                if (wantBb) {
+                    try {
+                        controller.startBitbang()
+                    } catch (_: Throwable) {
+                    }
+                    return@postDelayed
+                }
+                if (wantJtag) {
+                    try {
+                        controller.jtagTest()
+                    } catch (_: Throwable) {
+                    }
+                    return@postDelayed
+                }
                 if (wantProbe) {
                     try {
                         controller.probe()

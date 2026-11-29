@@ -774,8 +774,12 @@ class IdeController(private val activity: MainActivity) {
     var debugStack by mutableStateOf<List<String>>(emptyList())
         private set
 
+    /** 「调试」面板里展示的板子信息（探测结果） */
+    var boardInfo by mutableStateOf<List<Pair<String, String>>>(emptyList())
+        private set
+
     fun startDebug() {
-        toast = "调试器还没接上（下一步做串口 gdbstub）"
+        toast = "源码级断点需要 OpenOCD/JTAG，本机暂不支持；先点「探测」读芯片信息"
     }
 
     fun debugContinue() {}
@@ -1287,7 +1291,7 @@ class IdeController(private val activity: MainActivity) {
      * 调试用：探测板子（芯片型号、安全状态、关键寄存器），不烧录。
      */
     fun probe() {
-        bottomTab = FLASH_TAB
+        bottomTab = DEBUG_TAB
         showTerminal = true
         flashBuf.setLength(0)
         flashLog = ""
@@ -1298,6 +1302,9 @@ class IdeController(private val activity: MainActivity) {
         } catch (_: Throwable) {
         }
         flashInfo = "探测板子…"
+        // 探测期间必须停掉串口读线程，否则它会把 ROM 的回包抢走
+        stopSerialReader()
+        val wasOpen = serialOpen
         Thread({
             try {
                 if (!serialOpen) {
@@ -1310,15 +1317,107 @@ class IdeController(private val activity: MainActivity) {
                 }
                 val c = conn ?: throw IllegalStateException("USB 串口没连上")
                 val f = com.espforge.ide.serial.EspFlasher(c, chip) { line -> ui { appendFlash(line) } }
-                f.probeChip()
-                ui { flashInfo = "探测完成" }
+                val info = f.probeChip()
+                ui {
+                    boardInfo = info
+                    flashInfo = if (info.isEmpty()) "探测失败" else "探测完成"
+                }
             } catch (t: Throwable) {
                 ui {
                     appendFlash("! " + (t.message ?: "未知错误"))
                     flashInfo = "探测失败"
                 }
+            } finally {
+                ui { if ((wasOpen || serialOpen) && serialOpen) startSerialReader() }
             }
         }, "probe").start()
+    }
+
+    /** 调试用：USB-JTAG 传输自检（读 IDCODE），为源码级调试打地基 */
+    fun jtagTest() {
+        bottomTab = DEBUG_TAB
+        showTerminal = true
+        flashBuf.setLength(0)
+        flashLog = ""
+        appendFlash("=== USB-JTAG 传输自检 ===")
+        stopSerialReader()
+        Thread({
+            try {
+                val list = com.espforge.ide.serial.UsbSerial.list(activity)
+                appendFlash("USB 设备数：${list.size}")
+                val info = list.firstOrNull() ?: throw IllegalStateException("没有检测到 USB 设备")
+                appendFlash("设备：${info.label()}")
+                val latch = java.util.concurrent.CountDownLatch(1)
+                var granted = false
+                com.espforge.ide.serial.UsbSerial.requestPermission(activity, info.device) { ok ->
+                    granted = ok
+                    latch.countDown()
+                }
+                latch.await(12, java.util.concurrent.TimeUnit.SECONDS)
+                appendFlash("USB 权限：$granted")
+                if (!granted) throw IllegalStateException("没有 USB 权限")
+
+                for (div in intArrayOf(1, 4, 16, 64)) {
+                    val j = com.espforge.ide.serial.JtagUsb(activity, info.device)
+                    if (!j.open(div)) {
+                        appendFlash("打开 JTAG 接口失败（div=$div）")
+                        j.close()
+                        continue
+                    }
+                    val id = j.readIdcode()
+                    appendFlash("命令流 div=%-3d → IDCODE = 0x%08X".format(div, id))
+                    val bb = j.readIdcodeBitbang()
+                    appendFlash(
+                        "逐线   div=%-3d → IDCODE = %s".format(
+                            div,
+                            if (bb == null) "读 TDO 失败" else "0x%08X".format(bb),
+                        )
+                    )
+                    j.close()
+                    if (bb != null && bb != 0L && bb != 0xFFFFFFFFL) {
+                        appendFlash("JTAG TAP 已通（逐线方式拿到 IDCODE）")
+                        break
+                    }
+                }
+            } catch (t: Throwable) {
+                appendFlash("! " + (t.message ?: "未知错误"))
+            } finally {
+                ui { if (serialOpen) startSerialReader() }
+            }
+        }, "jtag-test").start()
+    }
+
+    /** 调试用：把 USB-JTAG 暴露成 OpenOCD 的 remote_bitbang 适配器 */
+    private var bitbang: com.espforge.ide.serial.RemoteBitbang? = null
+
+    fun startBitbang() {
+        bottomTab = DEBUG_TAB
+        showTerminal = true
+        flashBuf.setLength(0)
+        flashLog = ""
+        stopSerialReader()
+        Thread({
+            try {
+                val info = com.espforge.ide.serial.UsbSerial.list(activity).firstOrNull()
+                    ?: throw IllegalStateException("没有检测到 USB 设备")
+                val latch = java.util.concurrent.CountDownLatch(1)
+                var granted = false
+                com.espforge.ide.serial.UsbSerial.requestPermission(activity, info.device) { ok ->
+                    granted = ok
+                    latch.countDown()
+                }
+                latch.await(12, java.util.concurrent.TimeUnit.SECONDS)
+                if (!granted) throw IllegalStateException("没有 USB 权限")
+                val bb = com.espforge.ide.serial.RemoteBitbang(activity, info.device, 5557) { line ->
+                    ui { appendFlash(line) }
+                }
+                if (!bb.start()) throw IllegalStateException("启动 remote_bitbang 失败")
+                bitbang = bb
+                appendFlash("remote_bitbang 已监听 5557（OpenOCD: adapter driver remote_bitbang）")
+            } catch (t: Throwable) {
+                appendFlash("! " + (t.message ?: "未知错误"))
+            }
+        }, "bitbang-start").start()
     }
 
     fun flash() {
