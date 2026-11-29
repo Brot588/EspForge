@@ -31,7 +31,7 @@ App 内点 ▶：  [930/930] 构建成功 · 66s
 CLI（run-as）：同一套资源包 + Toolchain.env() 也通过（用于对照排查）
 ```
 
-![App 内完整构建成功](docs/screenshot-build-success.png)
+![App 内构建成功](docs/espforge-build.png)
 
 ---
 
@@ -152,9 +152,7 @@ manifest.json
 实现要点：`IdeController.dockImeFocused` 由终端/串口 WebView 的 `setOnFocusChangeListener` 维护，
 编辑器拿到焦点时置 false；`Ui.kt` 里据此算 `dockLift`。
 
-![终端在键盘上方](docs/screenshot-terminal-keyboard.png)
-
-![搜索时键盘盖住、不挤压编辑区](docs/screenshot-keyboard-search.png)
+（这两处行为用文字描述即可：终端/串口拿到焦点时整块面板上移 `ime.bottom` 高度；编辑器/搜索拿到焦点时布局不动，键盘直接盖住。）
 
 ---
 
