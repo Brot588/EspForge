@@ -1436,20 +1436,39 @@ private fun DebugContent(c: IdeController) {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            DockAction(Icons.Filled.Usb, "探测芯片") { c.probe() }
-            DockAction(Icons.Filled.Refresh, "复位芯片", enabled = c.serialOpen) { c.serialReset() }
-            DockAction(Icons.Filled.Download, "进入下载模式", enabled = c.serialOpen) { c.serialToBootloader() }
+            DockAction(
+                Icons.Filled.BugReport,
+                "开始调试",
+                tint = if (c.debugActive) Color(0xFFE0B25C) else Muted,
+                enabled = c.serialOpen,
+            ) { c.startDebug() }
+            DockAction(Icons.Filled.PlayArrow, "继续", enabled = c.debugActive && c.debugPaused) { c.debugContinue() }
+            DockAction(Icons.Filled.SkipNext, "单步", enabled = c.debugActive && c.debugPaused) { c.debugStepOver() }
+            DockAction(
+                Icons.Filled.Stop,
+                "停止调试",
+                tint = if (c.debugActive) Color(0xFFFF8A80) else Muted,
+                enabled = c.debugActive,
+            ) { c.debugStop() }
         }
         if (c.boardInfo.isEmpty()) {
             Box(
                 Modifier.fillMaxWidth().weight(1f),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    "点右上「探测」读芯片型号 / Flash / 安全状态",
-                    fontSize = 11.sp,
-                    color = Muted,
-                )
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        if (c.serialOpen) "点右上开始调试" else "先连上 USB 串口",
+                        fontSize = 11.sp,
+                        color = Muted,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Box(
+                        Modifier.clickable { c.probe() }.padding(horizontal = 6.dp, vertical = 3.dp),
+                    ) {
+                        Text("读取板子信息", fontSize = 11.sp, color = Color(0xFF82AAFF))
+                    }
+                }
             }
         } else {
             LazyColumn(
@@ -1477,7 +1496,7 @@ private fun DebugContent(c: IdeController) {
             }
         }
         Text(
-            "源码级断点调试需要 OpenOCD + JTAG 协议栈，Android 上暂不可用；这里提供芯片身份和常用操作。",
+            "USB-JTAG 通道已打通（IDCODE 可读），正在接入 OpenOCD 做断点/单步/变量。",
             fontSize = 10.sp,
             color = Muted,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
