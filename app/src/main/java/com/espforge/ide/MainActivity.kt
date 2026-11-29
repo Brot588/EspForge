@@ -88,14 +88,29 @@ class MainActivity : ComponentActivity() {
             intent?.getBooleanExtra("probe", false) == true ||
             intent?.getBooleanExtra("build", false) == true ||
             intent?.getBooleanExtra("jtag", false) == true ||
-            intent?.getBooleanExtra("bb", false) == true
+            intent?.getBooleanExtra("bb", false) == true ||
+            intent?.getBooleanExtra("openocd", false) == true
         ) {
             val wantFlash = intent?.getBooleanExtra("flash", false) == true
             val wantProbe = intent?.getBooleanExtra("probe", false) == true
             val wantBuild = intent?.getBooleanExtra("build", false) == true
             val wantJtag = intent?.getBooleanExtra("jtag", false) == true
             val wantBb = intent?.getBooleanExtra("bb", false) == true
+            val wantOcd = intent?.getBooleanExtra("openocd", false) == true
             android.os.Handler(mainLooper).postDelayed({
+                if (wantOcd) {
+                    try {
+                        if (!controller.serialOpen) controller.connectSerial()
+                        android.os.Handler(mainLooper).postDelayed({
+                            try {
+                                controller.startDebug()
+                            } catch (_: Throwable) {
+                            }
+                        }, 2500)
+                    } catch (_: Throwable) {
+                    }
+                    return@postDelayed
+                }
                 if (wantBb) {
                     try {
                         controller.startBitbang()

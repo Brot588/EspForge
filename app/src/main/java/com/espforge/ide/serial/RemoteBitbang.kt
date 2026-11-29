@@ -69,37 +69,37 @@ class RemoteBitbang(
             val ins = client.getInputStream()
             val outs = client.getOutputStream()
             var clocks = 0
+            var reads = 0
             while (running) {
                 val b = ins.read()
                 if (b < 0) break
                 val c = b.toChar()
                 when {
                     c in '0'..'7' -> {
+                        // 只设置 TCK/TMS/TDI，不回数据
                         val v = c - '0'
                         val tck = (v shr 2) and 1
                         val tms = (v shr 1) and 1
                         val tdi = v and 1
                         jtag.setLines(tms, tdi, tck)
-                        if (tck == 1) {
-                            val tdo = jtag.readTdo()
-                            outs.write(if (tdo == 1) '1'.code else '0'.code)
-                            outs.flush()
-                            clocks++
-                        }
-                    }
-                    c == 'r' || c == 's' || c == 't' || c == 'u' -> {
-                        // TRST/SRST 电平：本次不用，记下来便于排查
-                        log("remote_bitbang: 复位线 $c")
+                        clocks++
                     }
                     c == 'R' -> {
-                        // 系统复位请求：TAP 复位即可
-                        jtag.tapReset()
+                        // Read request：采样 TDO，回一个字节
+                        val tdo = jtag.readTdo()
+                        outs.write(if (tdo == 1) '1'.code else '0'.code)
+                        outs.flush()
+                        reads++
+                    }
+                    c == 'r' || c == 's' || c == 't' || c == 'u' -> {
+                        // Reset trst/srst：S3 的 SETIO 也支持这两位，暂时只记录
+                        log("remote_bitbang: 复位线 $c")
                     }
                     c == 'Q' -> break
                     c == 'B' || c == 'b' -> {}
                 }
             }
-            log("remote_bitbang: 会话结束，共 $clocks 个时钟")
+            log("remote_bitbang: 会话结束，共 $clocks 个时钟 / $reads 次采样")
         } catch (t: Throwable) {
             log("remote_bitbang: 会话异常 ${t.message ?: "?"}")
         } finally {

@@ -778,15 +778,117 @@ class IdeController(private val activity: MainActivity) {
     var boardInfo by mutableStateOf<List<Pair<String, String>>>(emptyList())
         private set
 
+    /** OpenOCD 进程（调试用） */
+    private var openocdProc: Process? = null
+
     fun startDebug() {
-        toast = "源码级断点需要 OpenOCD/JTAG，本机暂不支持；先点「探测」读芯片信息"
+        if (debugActive) {
+            toast = "调试已经在跑"
+            return
+        }
+        if (!serialOpen) {
+            toast = "先连上 USB 串口"
+            return
+        }
+        val dir = File(App.ctx.filesDir, "openocd")
+        val bin = File(dir, "openocd")
+        if (!bin.isFile) {
+            toast = "缺少 openocd（files/openocd/openocd）"
+            return
+        }
+        bottomTab = DEBUG_TAB
+        showTerminal = true
+        flashBuf.setLength(0)
+        flashLog = ""
+        stopSerialReader()
+        Thread({
+            try {
+                val info = com.espforge.ide.serial.UsbSerial.list(activity).firstOrNull()
+                    ?: throw IllegalStateException("没有检测到 USB 设备")
+                val latch = java.util.concurrent.CountDownLatch(1)
+                var granted = false
+                com.espforge.ide.serial.UsbSerial.requestPermission(activity, info.device) { ok ->
+                    granted = ok
+                    latch.countDown()
+                }
+                latch.await(12, java.util.concurrent.TimeUnit.SECONDS)
+                if (!granted) throw IllegalStateException("没有 USB 权限")
+
+                // 1) 先把 USB-JTAG 暴露成 remote_bitbang
+                val bb = com.espforge.ide.serial.RemoteBitbang(activity, info.device, 5557) { line ->
+                    ui { appendFlash(line) }
+                }
+                if (!bb.start()) throw IllegalStateException("remote_bitbang 启动失败")
+                bitbang = bb
+                ui { appendFlash("remote_bitbang 已监听 127.0.0.1:5557") }
+
+                // 2) 再拉 OpenOCD，让它连本地 remote_bitbang
+                File(dir, "bb.cfg").writeText(
+                    "adapter driver remote_bitbang\n" +
+                        "remote_bitbang host 127.0.0.1\n" +
+                        "remote_bitbang port 5557\n"
+                )
+                val pb = ProcessBuilder(
+                    bin.absolutePath,
+                    // S3 的 cfg 支持单核模式：默认 0x03 会去连 cpu1，而 cpu1 常常检不出来
+                    "-c", "set _ONLYCPU 1",
+                    "-f", "bb.cfg",
+                    "-f", "target/esp32s3.cfg",
+                )
+                    .directory(dir)
+                    .redirectErrorStream(true)
+                pb.environment()["OPENOCD_SCRIPTS"] = File(dir, "tcl").absolutePath
+                val p = pb.start()
+                openocdProc = p
+                ui {
+                    debugActive = true
+                    debugPaused = false
+                    debugPrep = "OpenOCD 已启动，等待 gdb 连接"
+                    statusLine = "调试：OpenOCD 已启动"
+                }
+                p.inputStream.bufferedReader().forEachLine { line ->
+                    ui { appendFlash("[ocd] $line") }
+                    if (line.contains("Listening on port 3333")) {
+                        ui { debugPrep = "gdb server 就绪（127.0.0.1:3333）" }
+                    }
+                }
+                val code = p.waitFor()
+                ui {
+                    debugActive = false
+                    debugPaused = false
+                    appendFlash("[ocd] 退出码 $code")
+                }
+            } catch (t: Throwable) {
+                ui {
+                    debugActive = false
+                    appendFlash("! 调试启动失败：" + (t.message ?: "未知错误"))
+                }
+            } finally {
+                ui { if (serialOpen) startSerialReader() }
+            }
+        }, "openocd").start()
     }
 
     fun debugContinue() {}
     fun debugStepOver() {}
     fun debugStepInto() {}
     fun debugStepOut() {}
-    fun debugStop() {}
+    fun debugStop() {
+        try {
+            openocdProc?.destroy()
+        } catch (_: Throwable) {
+        }
+        openocdProc = null
+        try {
+            bitbang?.stop()
+        } catch (_: Throwable) {
+        }
+        bitbang = null
+        debugActive = false
+        debugPaused = false
+        debugReason = "已停止"
+        statusLine = "调试已停止"
+    }
     fun endDebug(message: String) {
         debugActive = false
         debugPaused = false
