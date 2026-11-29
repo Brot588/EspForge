@@ -786,6 +786,18 @@ class IdeController(private val activity: MainActivity) {
 
     private val serialLineBuf = StringBuilder()
 
+    /** ESP_ERROR_CHECK / assert 的形式：先记 file:line，遇到 func: 再合成一帧 */
+    private var pendingPanicFile: String? = null
+    private var pendingPanicLine = 0
+
+    private fun projectFilePath(raw: String): String {
+        var p = raw.trim().removePrefix("\"").removeSuffix("\"")
+        if (p.startsWith("./")) p = p.substring(2)
+        val dir = project?.dir
+        if (dir != null && !p.startsWith("/")) return File(dir, p).absolutePath
+        return p
+    }
+
     fun clearPanic() {
         panicReason = ""
         panicFrames = emptyList()
@@ -809,6 +821,44 @@ class IdeController(private val activity: MainActivity) {
      * 抓到 backtrace 就丢到后台线程跑 addr2line，结果同时写进面板和串口。
      */
     private fun scanPanicLine(line: String) {
+        val t = line.trim()
+
+        // assert / ESP_ERROR_CHECK 的形式：
+        //   file: "./main/main.c" line 28
+        //   func: ws_all_init
+        if (t.startsWith("file:")) {
+            val m = Regex("""line\s+(\d+)""").find(t)
+            if (m != null) {
+                pendingPanicFile = t.substringAfter("file:").substringBefore(" line").trim()
+                pendingPanicLine = m.groupValues[1].toIntOrNull() ?: 0
+            }
+            return
+        }
+        if (t.startsWith("func:") && pendingPanicFile != null) {
+            val fn = t.substringAfter("func:").trim().takeIf { it.isNotEmpty() }
+            val frame = com.espforge.ide.run.PanicFrame(
+                addr = 0,
+                func = fn,
+                file = projectFilePath(pendingPanicFile!!),
+                line = pendingPanicLine,
+            )
+            pendingPanicFile = null
+            ui {
+                panicFrames = panicFrames + frame
+                bottomTab = DEBUG_TAB
+                statusLine = "崩溃已定位到源码"
+            }
+            return
+        }
+        // ESP_ERROR_CHECK failed: xxx 也当成原因
+        if (t.startsWith("ESP_ERROR_CHECK failed") || t.startsWith("assert failed")) {
+            ui {
+                panicReason = t
+                statusLine = "检测到崩溃"
+            }
+            return
+        }
+
         com.espforge.ide.run.PanicDecoder.reasonOf(line)?.let { reason ->
             ui {
                 panicReason = reason

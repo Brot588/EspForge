@@ -1494,7 +1494,7 @@ private fun DebugContent(c: IdeController) {
                                     modifier = Modifier.width(24.dp),
                                 )
                                 Text(
-                                    "0x%08X".format(f.addr),
+                                    if (f.addr == 0L) "—" else "0x%08X".format(f.addr),
                                     fontSize = 11.sp,
                                     color = Color(0xFF9AA4B2),
                                     fontFamily = FontFamily.Monospace,
