@@ -58,7 +58,9 @@ TERMUX_LIBS = os.path.join(BUILD, 'termux-libs')
 ZIP_NAME = 'esp-idf-5.2.5-arm64.zip'
 ZIP_PATH = os.path.join(PACK, ZIP_NAME)
 
-CMAKE_ZIP = r'D:\DSH\codepad\app\src\main\assets\cmake.zip'
+# bionic cmake/ninja/make bundle (Termux packages, tree layout: bin/ lib/ share/).
+# Override with ESPSTUDIO_CMAKE_ZIP; default is <pack>/dl/cmake.zip so the build is self-contained.
+CMAKE_ZIP = os.environ.get('ESPSTUDIO_CMAKE_ZIP') or os.path.join(DL, 'cmake.zip')
 
 IDF_ZIP = os.path.join(DL, 'esp-idf-v5.2.5.zip')
 IDF_ROOT = 'esp-idf-v5.2.5/'
@@ -345,6 +347,7 @@ def stage_cmake(force=False):
             shutil.copyfileobj(src, out, 1 << 20)
         n += 1
     libdir = os.path.join(P_CMAKE, 'lib')
+    os.makedirs(libdir, exist_ok=True)
     copied = []
     # libarchive.so (bionic) DT_NEEDED libiconv.so / libxml2.so.16 / liblzma.so.5, which the
     # Termux cmake package gets from other packages; cmake.zip does not bundle them.
@@ -535,7 +538,10 @@ def stage_python(force=False):
 EXCLUDE_FROM_REQS = ('idf-component-manager',)   # offline pack: no registry access
 # IDF 5.2.5 calls esptool.get_default_connected_device(), which esptool 5.x removed.
 # Pin the 4.x line that 5.2.5 shipped with.
-REQ_OVERRIDES = {'esptool': 'esptool>=4.6,<5'}
+REQ_OVERRIDES = {'esptool': 'esptool>=4.6,<5',
+                 # esptool wants bitstring<5; 4.3+ pulls bitarray/tibs (native Rust/C, impossible
+                 # on bionic) and 5.x pulls tibs too, so stay on the last pure-python line.
+                 'bitstring': 'bitstring<4.2'}
 SDIST_VENDORED = {'pyyaml': ('lib/yaml', 'yaml')}
 FROM_TERMUX = ('cryptography', 'psutil')
 # pulled in by "cryptography" when resolved from PyPI; our cryptography comes from Termux
@@ -586,8 +592,11 @@ def site_install(pkg, target):
                  '--upgrade', '--no-deps', '--no-warn-script-location'] + PLATFORM_FLAGS + [pkg])
     if ok:
         return 'wheel-pure'
+    # esptool 4.x ships sdist only, and its build deps would need a second network round trip
+    # (and a writable isolated env); build it with the host setuptools instead.
     ok2, _ = pip(['install', '--disable-pip-version-check', '--target', target, '--no-compile',
-                  '--upgrade', '--no-deps', '--no-warn-script-location', '--no-binary=:all:', pkg])
+                  '--upgrade', '--no-deps', '--no-warn-script-location', '--no-build-isolation',
+                  '--no-binary=:all:', pkg])
     return 'sdist-built' if ok2 else 'FAILED'
 
 
@@ -645,7 +654,7 @@ def audit_site():
                 continue
             if dep_name in FROM_TERMUX or dep_name == 'pyyaml':
                 continue
-            missing.setdefault(dep_name, []).append(name)
+            missing.setdefault(dep_name, []).append({'from': name, 'spec': dep.strip()})
     return dict(installed=sorted(have), missing=missing)
 
 
@@ -682,7 +691,15 @@ def stage_site(force=False):
             result[pkg] = how
             log('   %-34s %s' % (pkg, how))
         aud = audit_site()
-        pending = [d for d in sorted(aud['missing']) if d not in done]
+        # carry the requirer's spec (e.g. "bitstring!=4.2.0,<5,>=3.1.6"), not just the bare
+        # name: installing the latest release would break the constraint (bitstring 5 needs
+        # tibs, a Rust extension that cannot exist on bionic).
+        pending = []
+        for dep in sorted(aud['missing']):
+            if dep in done:
+                continue
+            spec = REQ_OVERRIDES.get(dep) or aud['missing'][dep][0]['spec'] or dep
+            pending.append(spec)
     for pkg, (sub, mod) in SDIST_VENDORED.items():
         info = vendor_sdist(pkg, sub, mod, P_SITE)
         result[pkg] = info or 'FAILED'

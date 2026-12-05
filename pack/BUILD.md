@@ -15,30 +15,30 @@ xtensa 工具链（glibc/aarch64）+ bionic 版 cmake/ninja/make + bionic CPytho
 | 项目 | 值 |
 | --- | --- |
 | 文件名 | `esp-idf-5.2.5-arm64.zip` |
-| 字节数 | 360624951 |
-| 大小 | 343.9 MiB (360.6 MB) |
-| SHA-256 | `66a39432767dbc7131c81194d4f6871960dae392fef00f2166613398168a4f13` |
-| zip 条目数 | 24351 |
-| 构建时间 | 2026-11-25T23:55:12+0800 |
+| 字节数 | 368373979 |
+| 大小 | 351.3 MiB (368.4 MB) |
+| SHA-256 | `1d7bbfad4c331c960a2a5ed25daec964f0833a64b34916b449919ad9bdd19eef` |
+| zip 条目数 | 23999 |
+| 构建时间 | 2026-12-05T23:02:34+0800 |
 
 ## 2. 体积构成（解压后 / zip 内压缩后）
 
 | 顶层目录 | 解压后 | zip 内 | 占比 | 文件数 |
 | --- | ---: | ---: | ---: | ---: |
-| `tools/xtensa-esp32s3-elf` | 388.4 MiB | 118.2 MiB | 34.9% | 1905 |
-| `tools/xtensa-esp32-elf` | 384.3 MiB | 117.9 MiB | 34.8% | 1944 |
-| `esp-idf` | 284.5 MiB | 57.7 MiB | 17.0% | 15375 |
-| `tools/python` | 50.1 MiB | 19.7 MiB | 5.8% | 763 |
-| `tools/cmake` | 32.6 MiB | 13.4 MiB | 4.0% | 1832 |
-| `tools/python-site` | 33.7 MiB | 10.2 MiB | 3.0% | 2519 |
-| `glibc` | 5.0 MiB | 1.9 MiB | 0.6% | 12 |
+| `tools/xtensa-esp32s3-elf` | 388.4 MiB | 118.2 MiB | 34.1% | 1905 |
+| `tools/xtensa-esp32-elf` | 384.3 MiB | 117.9 MiB | 34.0% | 1944 |
+| `esp-idf` | 284.3 MiB | 57.6 MiB | 16.6% | 15369 |
+| `tools/cmake` | 59.5 MiB | 24.6 MiB | 7.1% | 1833 |
+| `tools/python` | 48.9 MiB | 19.0 MiB | 5.5% | 762 |
+| `tools/python-site` | 26.3 MiB | 7.2 MiB | 2.1% | 2173 |
+| `glibc` | 5.0 MiB | 1.9 MiB | 0.5% | 12 |
 | `manifest.json` | 0.0 MiB | 0.0 MiB | 0.0% | 1 |
-| **合计** | **1178.8 MiB** | **339.0 MiB** | 100% | 24351 |
+| **合计** | **1196.7 MiB** | **346.5 MiB** | 100% | 23999 |
 
-解压后总计 **1178.8 MiB**，24351 个文件；zip 实际大小 **343.9 MiB**。
+解压后总计 **1196.7 MiB**，23999 个文件；zip 实际大小 **351.3 MiB**。
 
-> **关于 300MB 目标**：当前 zip 为 343.9 MiB（360.6 MB），超出 300MB 目标约 43 MiB。
-> 两个 per-chip 工具链合计占压缩后 236 MiB（约 69%），且无法安全再裁：
+> **关于 300MB 目标**：当前 zip 为 351.3 MiB（368.4 MB），超出 300MB 目标约 51 MiB。
+> 两个 per-chip 工具链合计占压缩后 236 MiB（约 68%），且无法安全再裁：
 > `libexec/gcc/*/cc1`、`cc1plus`、`collect2`、`lto1` 是编译器本体；sysroot 里的 `no-rtti` 多库
 > 变体是 IDF 默认配置（`CONFIG_COMPILER_CXX_RTTI=n` 会加 `-fno-rtti`）**必需**的；`esp32-psram`
 > 变体是开启 PSRAM 的板子（WROVER 等）必需。删任何一个都会让默认工程链接失败，因此保持原样。

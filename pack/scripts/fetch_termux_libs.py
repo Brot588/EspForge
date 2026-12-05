@@ -1,14 +1,28 @@
 """从 Termux 镜像批量取共享库（给 bionic cmake 补齐 libarchive 的依赖链）。
 
 用法: python fetch_termux_libs.py libiconv libxml2 liblzma libzstd
-产物落在 pack/build/termux-libs/，同名 .so 与 .so.N 都会有一份真实文件（zip 不保 symlink）。
+产物落在 <repo>/pack/build/termux-libs/，同名 .so 与 .so.N 都会有一份真实文件（zip 不保 symlink）。
 """
-import gzip, io, lzma, os, sys, tarfile, urllib.request
+import gzip
+import io
+import lzma
+import os
+import ssl
+import sys
+import tarfile
+import urllib.request
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+PACK = os.path.dirname(HERE)
 MIRROR = 'https://mirrors.tuna.tsinghua.edu.cn/termux/apt/termux-main/'
-DL = r'D:\DSH\espstudio\pack\dl'
-OUT = r'D:\DSH\espstudio\pack\build\termux-libs'
+DL = os.path.join(PACK, 'dl')
+OUT = os.path.join(PACK, 'build', 'termux-libs')
 os.makedirs(OUT, exist_ok=True)
+os.makedirs(DL, exist_ok=True)
+
+CTX = ssl.create_default_context()
+CTX.check_hostname = False
+CTX.verify_mode = ssl.CERT_NONE
 
 
 def load_index():
@@ -59,7 +73,8 @@ def fetch(name, index):
     deb = os.path.join(DL, os.path.basename(fn))
     if not os.path.exists(deb):
         print('下载', url)
-        with urllib.request.urlopen(url) as r, open(deb, 'wb') as f:
+        req = urllib.request.Request(url, headers={'User-Agent': 'packbuilder'})
+        with urllib.request.urlopen(req, timeout=120, context=CTX) as r, open(deb, 'wb') as f:
             f.write(r.read())
     raw = ar_data(deb)
     got = 0

@@ -76,7 +76,7 @@ $env:TEMP='D:\DSH\espstudio\.ntmp'               # 同理，默认 TEMP 会被 A
 
 ## 三、资源包（不进 APK）
 
-`pack\esp-idf-5.2.5-arm64.zip`　**343.9 MiB**　sha256 `66a39432767dbc7131c81194d4f6871960dae392fef00f2166613398168a4f13`
+`pack\esp-idf-5.2.5-arm64.zip`　**351.3 MiB**　sha256 `1d7bbfad4c331c960a2a5ed25daec964f0833a64b34916b449919ad9bdd19eef`
 
 ```
 esp-idf/                  ESP-IDF v5.2.5（裁掉 .git/docs/examples）
