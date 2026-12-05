@@ -32,27 +32,27 @@
   },
   "wrapperTargetsTotal": 92,
   "bionicExecutables": {
-    "tools/cmake/bin": 3,
+    "tools/cmake/bin": 5,
     "tools/python/bin": 3
   },
   "sizes": {
-    "totalBytes": 1236028667,
-    "totalFiles": 24351,
+    "totalBytes": 1254867121,
+    "totalFiles": 23999,
     "topLevel": {
-      "esp-idf": 298331073,
+      "esp-idf": 298058747,
       "glibc": 5293504,
       "manifest.json": 3473,
-      "tools": 932400617
+      "tools": 951511397
     },
     "tools": {
-      "tools/cmake": 34210542,
-      "tools/python": 52561954,
-      "tools/python-site": 35352634,
+      "tools/cmake": 62369513,
+      "tools/python": 51275867,
+      "tools/python-site": 27590530,
       "tools/xtensa-esp32-elf": 403013937,
       "tools/xtensa-esp32s3-elf": 407261550
     }
   },
-  "builtAt": "2026-11-25T23:55:12+0800",
+  "builtAt": "2026-12-05T23:02:34+0800",
   "entrypoints": {
     "idfPy": "esp-idf/tools/idf.py",
     "gccEsp32": "tools/xtensa-esp32-elf/bin/xtensa-esp32-elf-gcc",
@@ -86,7 +86,7 @@
   "toolchainWrappers": "ld-linux-aarch64.so.1 --library-path <abs>/glibc/lib <abs>/tools/<chip>-elf/<real> \"$@\"",
   "zip": {
     "fileName": "esp-idf-5.2.5-arm64.zip",
-    "sizeBytes": 360624951,
-    "sha256": "66a39432767dbc7131c81194d4f6871960dae392fef00f2166613398168a4f13"
+    "sizeBytes": 368373979,
+    "sha256": "1d7bbfad4c331c960a2a5ed25daec964f0833a64b34916b449919ad9bdd19eef"
   }
 }

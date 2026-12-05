@@ -39,7 +39,7 @@
 ## 安装
 
 1. 下载 [EspForge-1.0.0-arm64.apk](https://github.com/Brot588/EspForge/releases/latest)（arm64，Android 8.0+）
-2. 首次打开按提示导入 **ESP-IDF 资源包 zip**（约 344 MB，解压约 1.2 GB；体积太大，不放进 APK）
+2. 首次打开按提示导入 **ESP-IDF 资源包 zip**（约 351 MB，解压约 1.2 GB；体积太大，不放进 APK）
 3. 插上板子 → 连接串口 → 构建 → 烧录
 
 > 平板只有一个 USB-C？把 adb 切到无线，USB 口留给板子：
@@ -63,7 +63,7 @@ Windows 上可以用 `build.ps1` 一键构建（会自动找本机工具链）�
 ### 资源包（不进仓库）
 
 编译能力依赖一个 ESP-IDF 5.2.5 + xtensa 工具链 + cmake/ninja + python + glibc 的资源包
-（344 MiB zip / 1.2 GiB 解压）。生成与校验脚本在 `pack/scripts/`，App 里通过「导入资源包」安装，
+（351 MiB zip / 1.2 GiB 解压）。生成与校验脚本在 `pack/scripts/`，App 里通过「导入资源包」安装，
 导入后会自动解压、补权限、生成垫片并做系统兼容修补。
 
 ## 为什么这件事不简单
@@ -113,3 +113,4 @@ GPL-3.0（沿用 [CodePad](https://github.com/Brot588/CodePad-Android)）。第�
 许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 本项目与乐鑫（Espressif）无关，仅使用其公开发布的 ESP-IDF 与工具链。
+
