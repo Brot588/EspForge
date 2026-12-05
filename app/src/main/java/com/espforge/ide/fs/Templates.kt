@@ -80,9 +80,35 @@ object Templates {
 
         ## 目录
 
-        - `CMakeLists.txt` — 顶层工程文件，引用 `${'$'}IDF_PATH/tools/cmake/project.cmake`
-        - `main/` — 主组件，`idf_component_register` 里登记源码
-        - `sdkconfig.defaults` — 默认配置（首次构建时并入 `sdkconfig`）
+        ```
+        CMakeLists.txt       顶层工程文件：include(${'$'}ENV{IDF_PATH}/tools/cmake/project.cmake) + project(...)
+        main/CMakeLists.txt  主组件的文件清单：idf_component_register(SRCS ... INCLUDE_DIRS ".")
+        main/main.c          入口源码
+        sdkconfig.defaults   默认配置，首次构建时并入 sdkconfig
+        ```
+
+        ## 为什么有两个 CMakeLists.txt
+
+        这是 ESP-IDF 的规定结构，不是重复。IDF 的构建模型是「一个 project + N 个 component」：
+
+        - **顶层 `CMakeLists.txt`**：整个工程只有这一个，只做两件事——把 IDF 的构建系统拉起来、声明工程名。
+        - **`main/CMakeLists.txt`**：`main` 只是默认组件，每个组件都要自己声明编译哪些源文件、头文件目录在哪。
+
+        两个都不能删：顶层没了 `idf.py` 认不出这是 IDF 工程；`main/CMakeLists.txt` 没了 CMake 会报
+        `Failed to resolve component 'main'`。
+
+        点开文件看第一行就能分辨：有 `project(...)` 的是顶层，有 `idf_component_register(...)` 的是组件。
+
+        ## 加源文件
+
+        在 `main/` 下新建 `.c` 之后，一定要把文件名写进 `main/CMakeLists.txt`，否则不会被编译：
+
+        ```cmake
+        idf_component_register(
+            SRCS "main.c" "led.c"
+            INCLUDE_DIRS "."
+        )
+        ```
 
         ## 在这个 App 里
 
