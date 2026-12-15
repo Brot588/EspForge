@@ -41,6 +41,8 @@ object UsbSerial {
             val pid = device.productId
             val chip = when {
                 vid == 4292 -> "CP210x"
+                vid == 6790 && pid == 0x55D3 -> "CH343"
+                vid == 6790 && pid == 0x55D4 -> "CH9102"
                 vid == 6790 -> "CH34x"
                 vid == 1027 -> "FTDI"
                 vid == 12346 -> "ESP32 原生 USB"

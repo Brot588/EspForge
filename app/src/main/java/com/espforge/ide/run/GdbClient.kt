@@ -1,5 +1,6 @@
 package com.espforge.ide.run
 
+import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 
@@ -151,6 +152,13 @@ class GdbClient(
                 ?: throw RspTimeoutException("等待 gdbstub 回复超时（$command）")
             if (p.startsWith("O") && p.length > 1 && p != "OK") {
                 emitConsole(p.substring(1))
+                continue
+            }
+            // 串口 gdbstub 在目标停下后会多发一份停止包：单步 's' 先回 $S05，紧接着又补一个
+            // $T05（调试入口还是从 uart_int 进来时也会带一份）。这类停止包和当前命令的
+            // 回复无关（真正在等停止包的只有 waitForStop），先丢掉，否则会被当成 g 的
+            // 寄存器回复——之前单步后读寄存器拿到 "T05" 报「寄存器包为空」就是这么来的。
+            if (p.startsWith("T") || p.startsWith("S") || p.startsWith("W") || p.startsWith("X")) {
                 continue
             }
             return p

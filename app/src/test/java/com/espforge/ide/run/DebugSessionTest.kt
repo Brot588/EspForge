@@ -191,6 +191,9 @@ class DebugSessionTest {
                     if (pcIndex + 1 < execPath.size) pcIndex++
                     regs[0] = execPath[pcIndex].toInt()
                     sendPacket("S05")
+                    // 真机（ESP-IDF 5.2.5 gdbstub_handle_debug_int）单步后除了 S05 还会
+                    // 补发一份 T05 停止包，客户端必须把它当杂包丢掉，不能当成下一条命令的回复
+                    sendPacket("T05")
                 }
                 cmd == "k" -> {
                     sendRaw("OK")
@@ -209,6 +212,7 @@ class DebugSessionTest {
         private val lines: Map<Long, Pair<String, Int>>,
         private val addrs: Map<Pair<String, Int>, Long>,
         private val calls: Map<Long, Long> = emptyMap(),
+        private val afterCall: Set<Long> = emptySet(),
     ) : DebugElf {
         override fun prepare(onProgress: (String) -> Unit) {}
         override fun addressOfLine(relPath: String, line: Int): Long? = addrs[relPath to line]
@@ -225,6 +229,7 @@ class DebugSessionTest {
         ): List<Pair<String, String>> = listOf("pc" to "0x%08x".format(pc))
 
         override fun callReturnAddress(pc: Long): Long? = calls[pc]
+        override fun isAfterCall(addr: Long): Boolean = addr in afterCall
     }
 
     private fun buildSession(
@@ -232,10 +237,11 @@ class DebugSessionTest {
         lines: Map<Long, Pair<String, Int>>,
         addrs: Map<Pair<String, Int>, Long>,
         calls: Map<Long, Long> = emptyMap(),
+        afterCall: Set<Long> = emptySet(),
     ): Triple<EspDebugger, FakeGdbstub, AtomicBoolean> {
         val pipe = PipeIo()
         val stub = FakeGdbstub(pipe, execPath)
-        val elf = FakeDebugElf(lines, addrs, calls)
+        val elf = FakeDebugElf(lines, addrs, calls, afterCall)
         val detachReq = AtomicBoolean(false)
         val dbg = EspDebugger(pipe.client, elf, isDetachRequested = { detachReq.get() })
         return Triple(dbg, stub, detachReq)
@@ -423,6 +429,32 @@ class DebugSessionTest {
         assertEquals(setOf(0x100L), stub.breakpoints)
         val cleared = dbg.syncBreakpoints(emptyList())
         assertEquals(0, cleared.activeAddrs.size)
+        assertTrue(stub.breakpoints.isEmpty())
+    }
+
+    @Test
+    fun stepOutRestoresCall8ReturnAddressFromA0() {
+        // 真机返回值：a0 高两位是 callinc(0b10)，低 30 位是返回地址去掉 0x40000000 后的值。
+        // 0x82000103 应还原成 0x42000103（之前只掩码得到 0x02000103，临时断点下错地址）。
+        val (dbg, stub, _) = buildSession(
+            execPath = listOf(0x42000200, 0x42000103, 0x42000105),
+            lines = mapOf(
+                0x42000200L to ("main.c" to 50),
+                0x42000103L to ("main.c" to 10),
+                0x42000105L to ("main.c" to 11),
+            ),
+            addrs = mapOf(
+                ("main.c" to 10) to 0x42000200L,
+                ("main.c" to 11) to 0x42000105L,
+            ),
+            afterCall = setOf(0x42000103L),
+        )
+        assertTrue(dbg.attach(1, 800))
+        stub.regs[1] = 0x82000103.toInt()
+        val p = dbg.stepOutAndWait()!!
+        assertEquals(0x42000103L, p.pc)
+        assertEquals("跳出", p.reason)
+        // 临时断点已摘掉
         assertTrue(stub.breakpoints.isEmpty())
     }
 

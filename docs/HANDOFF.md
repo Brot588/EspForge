@@ -511,3 +511,39 @@ App 进程 seccomp 下可跑；on-device 自检 `adb shell am start -n <pkg>/com
   没有 `CONFIG_ESP_SYSTEM_GDBSTUB_RUNTIME=y` 的旧固件也进不去（启动失败会在面板给出三条排查提示）；
 - 测试：`gradle :app:testDebugUnitTest`（14 项：行表/CFA/位置列表/DWARF/变量求值 + 假 gdbstub 全流程）；
   `debug` 构建带 `applicationIdSuffix ".dev"`，可与已装正式包（不同调试证书）共存。
+
+---
+
+## 九·八、原生 USB-Serial/JTAG 调试（2026-12-15 补丁 + 实机验证）
+
+### 固件补丁（已存 `docs/usb-gdbstub/`，并已应用到平板的 `files/pack/.../esp_gdbstub/src/`）
+
+- `gdbstub_transport.c` USB 分支：`esp_gdbstub_getfifo()` 非阻塞读 RX FIFO 找 `0x03` 并清收包中断；
+- `gdbstub.c`：`esp_gdbstub_init()` 在 `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG` 时挂
+  `ETS_USB_SERIAL_JTAG_INTR_SOURCE` + 使能 `SERIAL_OUT_RECV_PKT`；`gdbstub_handle_uart_int()`
+  尾部只有 `doDebug` 为真才发裸 `OK`；
+- 工程 `blink` 的 `sdkconfig.defaults` 已改为 `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y`，
+  `CONFIG_ESP_SYSTEM_GDBSTUB_RUNTIME=y`，`main.c` 为调试演示程序（每秒 tick 一次，`vTaskDelay(pdMS_TO_TICKS(20))`；
+  注意 IDF 默认 100Hz tick，`pdMS_TO_TICKS(5)` 会截成 0 导致 task WDT 复位）。
+
+### 平板侧对资源包做的修复（重导 pack 会丢，需重做）
+
+v1.0.0 资源包 `tools/cmake/lib` 缺 Termux 版 libcurl 依赖，cmake 一启动就 "CANNOT LINK"：
+补了 `libnghttp2.so`、`libnghttp3.so`、`libngtcp2.so`、`libngtcp2_crypto_ossl.so`、`libssh2.so`
+（packages.termux.dev aarch64 deb）和 `libssl.so.4`/`libcrypto.so.4`（openssl 4.1.1）。
+补完后 App 内 `idf.py set-target esp32s3` + 构建 71s 成功。
+
+### App 侧协议/逻辑修正（都是真机联调暴露出来的）
+
+1. **单步后的迟到停止包**：真机 `s` 之后先回 `$S05#..`，紧接着又补一份 `$T05#..`；
+   以前 `send("g")` 把 `T05` 当寄存器回复 → `寄存器包为空` → 调试被中断。
+   现在 `GdbClient.send()` 统一跳过 `T/S/W/X` 开头的停止包（只 `waitForStop` 消费停止包）。
+2. **跳出地址还原**：`a0` 低 30 位 + `0x40000000`，再用 `isAfterCall`（`objdump` 校验前一条是 call）
+   验证；函数入口（`entry` 未执行）`a0` 还是外层窗口的值，验证不过就退化为逐指令单步。
+3. **真机验证项**（左口 / 原生 USB）：开始调试（Ctrl+C 停在 `cpu.c:145`）、断点命中
+   （`main.c:12`，局部变量 `a/ b/ sum/ p`）、继续、单步跳过（call 用临时断点）、单步进入、
+   跳出（停在 `app_main` `main.c:20`）、停止后目标恢复 tick 输出。
+4. 调试失败时 `debugNotice` 以前被旧的 panicFrames 分支挡住看不到，`DebugContent` 非激活态已显示。
+5. 首次 `c/s` 之后 `sdkconfig` 里注意 `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` 时 `esp_gdbstub`
+   真实停止信号为 `T0b`（某些入口）需靠 `waitForStop` 的 T/S 通配兼容，现有实现已覆盖。
+6. 单测：假 gdbstub 的 `s` 现在会多发 `T05`（复现真机），新增 `stepOutRestoresCall8ReturnAddressFromA0`。

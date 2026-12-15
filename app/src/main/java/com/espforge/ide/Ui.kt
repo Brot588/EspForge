@@ -1657,6 +1657,16 @@ private fun DebugContent(c: IdeController) {
                     contentAlignment = Alignment.Center,
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        if (c.debugNotice.isNotBlank()) {
+                            Text(
+                                "调试已中断：" + c.debugNotice,
+                                fontSize = 11.sp,
+                                color = Color(0xFFE0B25C),
+                                maxLines = 4,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                        }
                         Text(
                             "板子崩溃时会自动解析到这里",
                             fontSize = 11.sp,

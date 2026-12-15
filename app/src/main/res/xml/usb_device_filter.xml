@@ -6,6 +6,9 @@
     <!-- CH340 / CH341 (WCH)：NodeMCU、ESP32-WROOM 板常见 -->
     <usb-device vendor-id="6790" product-id="29987" />
     <usb-device vendor-id="6790" product-id="21795" />
+    <!-- CH343P / CH9102 (WCH)：ESP32-S3 双 Type-C 板子的 USB 转串口口（如 YD-ESP32-S3） -->
+    <usb-device vendor-id="6790" product-id="21971" />
+    <usb-device vendor-id="6790" product-id="21972" />
     <!-- FTDI FT232 -->
     <usb-device vendor-id="1027" product-id="24577" />
     <!-- Espressif 原生 USB（ESP32-S3 / S2 / C3 / C6） -->

@@ -264,6 +264,16 @@ class ElfDebugInfo(
         return list
     }
 
+    /** ret 是否紧跟在一条 call 指令之后（校验 a0 还原出的返回地址） */
+    override fun isAfterCall(ret: Long): Boolean {
+        val list = try {
+            disassemble(ret - 8, 8)
+        } catch (_: Throwable) {
+            return false
+        }
+        return list.any { it.isCall && it.addr < ret && it.addr + it.len == ret }
+    }
+
     /** 如果 pc 处是一条 call 指令，返回返回地址（pc + 指令长度） */
     override fun callReturnAddress(pc: Long): Long? {
         val inst = disasmForFunctionOf(pc)[pc] ?: return null

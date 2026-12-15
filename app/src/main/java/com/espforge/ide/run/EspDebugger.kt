@@ -8,6 +8,9 @@ interface DebugElf {
     fun symbolize(pc: Long): ElfDebugInfo.SourcePos?
     fun variablesAt(pc: Long, regs: IntArray, readMem: (Long, Int) -> ByteArray?): List<Pair<String, String>>
     fun callReturnAddress(pc: Long): Long?
+
+    /** addr 是否紧跟在一条 call 指令之后（用来校验 a0 算出来的返回地址是否可信） */
+    fun isAfterCall(addr: Long): Boolean = false
 }
 
 /** 编辑器里的一行断点（relPath 是工程相对路径，如 main/main.c） */
@@ -486,10 +489,19 @@ class EspDebugger(
         var pc = pcOf(regs)
         if (isDetachRequested()) return null
         if (lineChanged(startKey, pc)) return buildPause(regs, pc, "跳出", 5)
-        // gdbstub 的 a0 可能带着窗口增量（高两位），去掉后才是返回地址
-        var ret = (regs.getOrElse(1) { 0 }.toLong() and 0x3fffffffL)
-        if (ret == 0L || ret == pc) {
-            // 没有有效返回地址（顶层函数）：退化为单步
+        // Xtensa 的 call8 把 a0 高两位换成 callinc（0b10），低 30 位是原地址；
+        // ESP32-S3 代码位于 0x40000000..0x4fffffff（IROM 0x420xxxxx / IRAM 0x4037xxxx），
+        // 还原时要补回 0x40000000，只 & 0x3fffffff 会得到 0x020xxxxx 这种非法地址。
+        val a0 = regs.getOrElse(1) { 0 }.toLong() and 0xffffffffL
+        val ret = (a0 and 0x3fffffffL) or 0x40000000L
+        // 停在函数入口（entry 还没执行）时 a0 还是更外层窗口的，算出来的地址不指向调用点；
+        // 用反汇编校验返回地址前一条确实是 call，否则退化为逐指令单步。
+        val retValid = ret != pc && try {
+            elf.isAfterCall(ret)
+        } catch (_: Throwable) {
+            false
+        }
+        if (!retValid) {
             return stepIntoAndWait(64)
         }
         var steps = 0

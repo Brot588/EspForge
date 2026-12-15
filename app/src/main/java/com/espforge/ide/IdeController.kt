@@ -1117,6 +1117,7 @@ class IdeController(private val activity: MainActivity) {
                     }
                 }
             } catch (t: Throwable) {
+                android.util.Log.w("EspForgeRsp", "debug action failed", t)
                 try {
                     dbg.detach()
                 } catch (_: Throwable) {
@@ -1245,7 +1246,7 @@ class IdeController(private val activity: MainActivity) {
                             debugReason = "板子没有响应 gdbstub"
                             debugNotice = "确认三点：\n" +
                                 "1) 固件已烧录，且 sdkconfig 打开了 CONFIG_ESP_SYSTEM_GDBSTUB_RUNTIME=y（新建工程默认已开，改完要重新构建烧录）\n" +
-                                "2) 调试串口是 UART（CH340/CP210x）；ESP32-S3 原生 USB-Serial/JTAG 在 IDF 5.2 不支持运行时 Ctrl+C 进入\n" +
+                                "2) 调试串口是 UART（CH340/CP210x）；走 ESP32-S3 原生 USB-Serial/JTAG 口时固件要打 gdbstub 补丁（见 docs/usb-gdbstub）\n" +
                                 "3) 板子此刻在运行用户固件，不是下载模式"
                             statusLine = "调试启动失败"
                             toast = "板子没有响应 gdbstub"
