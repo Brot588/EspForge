@@ -13,11 +13,11 @@
 - **工程**：官方 ESP-IDF 结构（`CMakeLists.txt` + `main/` + `sdkconfig.defaults`），可原样拿到电脑上编译；支持新建 / 导入 / 导出 / 重命名 / 删除
 - **编辑**：Monaco 编辑器，语法高亮、补全、跳转定义、全局搜索，完全离线
 - **构建**：App 内直接跑 `idf.py build`，切芯片（ESP32 / ESP32-S3）自动 `set-target`
-- **烧录**：USB 直连，自己实现的 esptool 协议；支持 **ESP32-S3 原生 USB-JTAG**，不需要串口芯片
-- **串口**：实时日志、键盘输入、波特率切换、接收字节计数
+- **烧录**：USB 直连自动检测串口，自己实现的 esptool 协议；支持 **ESP32-S3 原生 USB-JTAG**，不需要串口芯片；烧完单次干净复位
+- **调试**：串口监视与调试信息在同一页面左右分屏——左边是暂停状态 / 局部变量，右边是实时串口日志
 - **崩溃定位**：`Guru Meditation` / `Backtrace` 自动解析成 `main.c:42`，点一下就跳到编辑器对应行
-- **断点调试**：走 ESP-IDF 自带的串口 gdbstub（UART）：行号槽设硬件断点、继续 / 单步跳过 / 单步进入 / 跳出、显示局部变量、暂停行高亮并自动跳到源码（ESP32 / S3 有 2 个硬件断点槽）
-- **Git 与终端**：内置 git；真 PTY，`idf.py`、`vim`、`top` 都能跑
+- **断点调试**：走 ESP-IDF 自带的串口 gdbstub——UART 口开箱即用，ESP32-S3 原生 USB-Serial/JTAG 打上仓库里的固件补丁后同样可用（见 `docs/usb-gdbstub/`）；行号槽设硬件断点、继续 / 单步跳过 / 单步进入 / 跳出、显示局部变量、暂停行高亮并自动跳到源码（ESP32 / S3 有 2 个硬件断点槽）
+- **Git 与终端**：内置 Termux git 2.56（随 APK 分发，首次启动自动解压，状态 / 提交 / diff / 分支面板）；真 PTY，提示符显示 `~/工程名`，`idf.py`、`vim`、`top` 都能跑
 
 ## 截图
 
@@ -33,10 +33,10 @@
 
 1. 新建工程（或导入 zip），选目标芯片
 2. 改 `main/main.c`
-3. 点 **▶ 构建** —— 平板本地编译，日志实时滚在面板里
-4. 连串口 → 点 **⚡ 烧录** —— 烧完自动复位并切到串口，直接看启动日志
-5. 崩了？串口里出现 panic 时，切到 **调试** 面板，点带源码的帧直接跳过去
-6. 想单步看变量？点行号槽打断点 → 切到 **调试** 面板点「开始调试」（固件需开启 `CONFIG_ESP_SYSTEM_GDBSTUB_RUNTIME=y`，新建工程默认已开）
+3. 点顶栏的 **🔨 构建** —— 平板本地编译，日志实时滚在面板里
+4. 点 **⚡ 烧录** —— 自动检测串口直接烧，烧完单次复位启动，页面不跳转
+5. 崩了？切到 **调试** 面板，右侧串口出现 panic 时会自动解析成源码行，点一下直接跳过去
+6. 想单步看变量？点行号槽打断点 → 点顶栏的 **🐛 开始调试**（调试中变绿）；继续 / 单步 / 停止在调试面板顶部栏（固件需开启 `CONFIG_ESP_SYSTEM_GDBSTUB_RUNTIME=y`，新建工程默认已开）
 
 ## 安装
 
@@ -61,6 +61,8 @@ aarch64-linux-android26-clang -O2 -shared -fPIC -o app/src/main/jniLibs/arm64-v8
 ```
 
 Windows 上可以用 `build.ps1` 一键构建（会自动找本机工具链）。
+
+内置 git 的 `app/src/main/assets/git.zip` 已随仓库提供（21 MB），克隆后直接构建即可，无需额外准备。
 
 ### 资源包（不进仓库）
 
@@ -88,26 +90,30 @@ Windows 上可以用 `build.ps1` 一键构建（会自动找本机工具链）�
 - 只支持 arm64 设备，`targetSdk = 28`（个人/侧载用途）
 - 资源包需单独导入，不在 APK 里
 - 芯片支持：ESP32、ESP32-S3
-- 源码级断点调试走 ESP-IDF 串口 gdbstub（复用 UART 控制台，不依赖 OpenOCD/JTAG）：
+- 源码级断点调试走 ESP-IDF 串口 gdbstub（不依赖 OpenOCD/JTAG）：
   - ESP32 / ESP32-S3 只有 2 个硬件断点槽，超出的断点会在调试面板提示未生效；
-  - 通过 Ctrl+C 进入 gdbstub 需要固件运行在 UART 控制台上（CH340/CP210x 等）；ESP32-S3 原生 USB-Serial/JTAG 在 IDF 5.2 下不支持运行时进入；
-  - 调试期间串口被 gdbstub 独占，看不到普通日志（脱离后恢复串口监视）；
+  - UART 控制台（CH340/CP210x 等）开箱即用；ESP32-S3 原生 USB-Serial/JTAG 在 IDF 5.2 的 gdbstub
+    实现不完整（`esp_gdbstub_getfifo()` 是 `TODO IDF-7264`），仓库 `docs/usb-gdbstub/` 提供固件补丁
+    （gdbstub USB 收包 + 初始化延迟到调度器启动后），打上后左口同样能调试；
+  - 调试期间串口被 gdbstub 独占（调试页右侧的串口视图暂停输出，脱离后恢复）；
   - 崩溃回溯解码（addr2line + `build/*.elf`）仍可用于事后定位
 
 ## 目录
 
 ```
 app/src/main/java/com/espforge/ide/
-├─ IdeController.kt   状态中枢：工程/文件/构建/串口/烧录/调试/终端
-├─ Ui.kt              Compose 界面（顶栏、资源管理器、编辑器、底部 Dock）
+├─ IdeController.kt   状态中枢：工程/文件/构建/烧录/调试/终端
+├─ Ui.kt              Compose 界面（顶栏工具栏、资源管理器、编辑器、底部 Dock）
 ├─ MainActivity.kt    三个 WebView（编辑器/终端/串口）、软键盘策略
-├─ run/Toolchain.kt   ★ 资源包导入/修补/垫片/IDF 环境变量
-├─ run/PanicDecoder.kt 崩溃回溯 → 源码行
+├─ run/Toolchain.kt   ★ 资源包导入/修补/垫片/IDF 环境变量/内置 git 解压
+├─ run/EspDebugger.kt ★ gdbstub 调试会话（断点/单步/变量），GdbClient 是 RSP 传输层
+├─ run/ElfDebugInfo.kt ★ DWARF 解析与磁盘缓存，PanicDecoder 负责崩溃回溯 → 源码行
 ├─ serial/            UsbSerial、EspFlasher（esptool 协议）、JtagUsb / RemoteBitbang
 ├─ fs/                工程、模板、工作区、搜索
 └─ term/              PTY（JNI）、TerminalSession
 native/               execshim.c、ptybridge.c、scprobe.c、sigsysprobe.c
 pack/scripts/         资源包构建与补丁脚本
+docs/usb-gdbstub/     ESP32-S3 原生 USB 口调试的固件补丁与说明
 docs/HANDOFF.md       ★ 交接文档：现状、修补清单、环境变量、排查方法
 docs/DESIGN.md        设计取舍（为什么不用 proot / patchelf / JTAG 等）
 ```
