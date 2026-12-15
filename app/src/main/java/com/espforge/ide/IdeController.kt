@@ -16,6 +16,7 @@ import com.espforge.ide.fs.Projects
 import com.espforge.ide.fs.Workspace
 import com.espforge.ide.run.Toolchain
 import com.espforge.ide.term.TerminalSession
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -153,6 +154,11 @@ class IdeController(private val activity: MainActivity) {
             // 网页预览已移除
         }
 
+        override fun onBreakpoints(path: String, linesJson: String) {
+            // JS 桥在子线程回调
+            ui { onEditorBreakpoints(path, linesJson) }
+        }
+
         override fun openPath(path: String) {
             ui {
                 val f = File(path)
@@ -170,8 +176,9 @@ class IdeController(private val activity: MainActivity) {
 
     fun switchProject(p: Project, persist: Boolean = true) {
         if (dirty) saveBuffer(null)
-        // 切工程时把还在跑/还在调的东西收掉
+        // 切工程时把还在跑/还在调的东西收掉（断点属于工程，也一并清空）
         if (debugActive) endDebug("已切换工程")
+        clearAllBreakpoints()
         project = p
         if (persist) Projects.setCurrent(p.id)
         expanded = setOf(p.dir.absolutePath)
@@ -302,12 +309,19 @@ class IdeController(private val activity: MainActivity) {
         val text = liveText.takeIf { dirty } ?: savedText
         if (!editorReady) return
         val root = project?.dir ?: f.parentFile
+        val rel = Workspace.relativePath(root, f)
         val payload = JSONObject()
-            .put("path", Workspace.relativePath(root, f))
+            .put("path", rel)
             .put("language", lang.monaco)
             .put("content", text)
             .put("absPath", f.absolutePath)
         js("CP.load($payload)")
+        // 编辑器是断点的展示端：切文件后把 Kotlin 侧记录的断点推下去
+        pushBreakpointsFor(rel)
+        // 暂停在别的文件时切回来，恢复暂停行高亮
+        if (debugActive && debugPaused && debugFileRel == rel && debugLine > 0) {
+            js("CP.setDebugLine($debugLine,true)")
+        }
         statusLine = "${lang.name} · ${f.name}"
     }
 
@@ -764,6 +778,8 @@ class IdeController(private val activity: MainActivity) {
         private set
     var debugPaused by mutableStateOf(false)
         private set
+    var debugBusy by mutableStateOf(false)
+        private set
     var debugReason by mutableStateOf("")
     var debugPrep by mutableStateOf("")
         private set
@@ -773,6 +789,26 @@ class IdeController(private val activity: MainActivity) {
         private set
     var debugStack by mutableStateOf<List<String>>(emptyList())
         private set
+    var debugFunc by mutableStateOf("")
+        private set
+    var debugFileRel by mutableStateOf<String?>(null)
+        private set
+    var debugPc by mutableStateOf(0L)
+        private set
+    var debugNotice by mutableStateOf("")
+        private set
+
+    /** 编辑器断点：工程相对路径 → 行号集合（JS 桥同步过来，Kotlin 侧是真源） */
+    private val breakpoints = LinkedHashMap<String, MutableSet<Int>>()
+
+    // 调试工作线程：所有 RSP 收发都在这条线程上串行执行
+    private val debugExec = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "esp-debug").apply { isDaemon = true }
+    }
+    private val debugDetachReq = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    @Volatile
+    private var debugger: com.espforge.ide.run.EspDebugger? = null
 
     /** 「调试」面板里展示的板子信息（探测结果） */
     var boardInfo by mutableStateOf<List<Pair<String, String>>>(emptyList())
@@ -931,122 +967,496 @@ class IdeController(private val activity: MainActivity) {
         }, "panic-selftest").start()
     }
 
-    /** OpenOCD 进程（调试用） */
-    private var openocdProc: Process? = null
+    // ------------------------------------------------------------ gdbstub 断点调试
+
+    private fun snapshotBreakpoints(): List<com.espforge.ide.run.BreakpointSpec> {
+        val out = ArrayList<com.espforge.ide.run.BreakpointSpec>()
+        synchronized(breakpoints) {
+            for ((path, lines) in breakpoints) {
+                for (l in lines.sorted()) out.add(com.espforge.ide.run.BreakpointSpec(path, l))
+            }
+        }
+        return out
+    }
+
+    private fun buildDebugNotice(sync: com.espforge.ide.run.BreakpointSync?, extra: String?): String {
+        val parts = ArrayList<String>()
+        if (sync != null) {
+            sync.error?.let { parts.add(it) }
+            if (sync.unresolved.isNotEmpty()) {
+                parts.add("未生效（该行没有可执行代码）：" + sync.unresolved.joinToString("、") { it.short() })
+            }
+            if (sync.overflow.isNotEmpty()) {
+                parts.add("超出硬件断点上限（ESP32/S3 只有 2 个）：" + sync.overflow.joinToString("、") { it.short() })
+            }
+        }
+        if (!extra.isNullOrBlank()) parts.add(extra)
+        return parts.joinToString("\n")
+    }
+
+    private fun onEditorBreakpoints(path: String, linesJson: String) {
+        val lines = HashSet<Int>()
+        try {
+            val arr = JSONArray(linesJson)
+            for (i in 0 until arr.length()) {
+                val ln = arr.optInt(i, 0)
+                if (ln > 0) lines.add(ln)
+            }
+        } catch (_: Throwable) {
+        }
+        val key = path.replace('\\', '/').removePrefix("./")
+        if (key.isBlank()) return
+        synchronized(breakpoints) {
+            if (lines.isEmpty()) breakpoints.remove(key) else breakpoints[key] = lines
+        }
+        android.util.Log.i("EspForgeDebug", "breakpoints $key -> ${lines.sorted()}")
+        if (debugActive && debugPaused && !debugBusy) {
+            debugExec.execute { syncBreakpointsWhilePaused() }
+        }
+    }
+
+    private fun pushBreakpointsFor(relPath: String) {
+        val lines = synchronized(breakpoints) { breakpoints[relPath]?.sorted() ?: emptyList() }
+        js("CP.setBreakpoints(${JSONArray(lines).toString()})")
+    }
+
+    private fun clearAllBreakpoints() {
+        synchronized(breakpoints) { breakpoints.clear() }
+    }
+
+    private fun syncBreakpointsWhilePaused() {
+        val dbg = debugger ?: return
+        if (!dbg.attached) return
+        val sync = try {
+            dbg.syncBreakpoints(snapshotBreakpoints())
+        } catch (t: Throwable) {
+            ui { if (debugActive && debugPaused) debugNotice = "断点同步失败：${t.message ?: "未知错误"}" }
+            return
+        }
+        ui {
+            if (debugActive && debugPaused) {
+                debugNotice = buildDebugNotice(sync, null)
+                statusLine = "断点已更新：${sync.activeAddrs.size} 个生效"
+            }
+        }
+    }
+
+    private fun applyPauseUi(info: com.espforge.ide.run.PauseInfo, sync: com.espforge.ide.run.BreakpointSync?) {
+        debugActive = true
+        debugPaused = true
+        debugBusy = false
+        debugPc = info.pc
+        debugFunc = info.func ?: "??"
+        debugLine = info.line
+        debugVars = info.vars
+        debugFileRel = info.relPath
+        debugReason = info.reason
+        debugPrep = ""
+        debugNotice = buildDebugNotice(sync, info.note)
+        debugStack = listOf(
+            "#0 %s  %s:%d  (0x%08X)".format(
+                info.func ?: "??",
+                info.relPath?.substringAfterLast('/') ?: "??",
+                info.line,
+                info.pc,
+            )
+        )
+        statusLine = "调试暂停：${info.func ?: "??"} ${info.relPath?.substringAfterLast('/') ?: "??"}:${info.line}"
+        val rel = info.relPath
+        if (rel.isNullOrBlank() || info.line <= 0) {
+            debugNotice = listOf(debugNotice, "0x%08X 处没有源码信息".format(info.pc))
+                .filter { it.isNotBlank() }.joinToString("\n")
+            js("CP.clearDebugLine()")
+            return
+        }
+        var file: File? = info.absPath?.let { File(it) }?.takeIf { it.isFile }
+        if (file == null) {
+            val root = project?.dir
+            if (root != null) file = File(root, rel).takeIf { it.isFile }
+        }
+        if (file == null) {
+            toast = "源文件找不到：$rel"
+            js("CP.clearDebugLine()")
+            return
+        }
+        val target = file
+        val same = active == target
+        if (!same) open(target)
+        val delay = if (same) 0L else 380L
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            if (debugActive && debugPaused && active == target) {
+                js("CP.setDebugLine(${info.line},true)")
+            }
+        }, delay)
+    }
+
+    /** 在调试工作线程上执行一次「恢复/单步」动作，并在停下后刷新界面 */
+    private fun runDebugAction(action: (com.espforge.ide.run.EspDebugger) -> com.espforge.ide.run.PauseInfo?) {
+        debugExec.execute {
+            val dbg = debugger
+            if (dbg == null || !dbg.attached) {
+                finishAfterDetach("调试已结束")
+                return@execute
+            }
+            try {
+                val info = action(dbg)
+                if (info == null || debugDetachReq.get()) {
+                    try {
+                        dbg.detach()
+                    } catch (_: Throwable) {
+                    }
+                    finishAfterDetach("已停止调试")
+                } else {
+                    val sync = try {
+                        dbg.syncBreakpoints(snapshotBreakpoints())
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    ui {
+                        if (debugActive && !debugDetachReq.get()) applyPauseUi(info, sync)
+                    }
+                }
+            } catch (t: Throwable) {
+                try {
+                    dbg.detach()
+                } catch (_: Throwable) {
+                }
+                debugger = null
+                val msg = t.message ?: "未知错误"
+                if (debugDetachReq.get()) {
+                    finishAfterDetach("已停止调试")
+                } else {
+                    ui {
+                        debugActive = false
+                        debugPaused = false
+                        debugBusy = false
+                        debugReason = "调试已中断"
+                        debugNotice = msg
+                        debugLine = 0
+                        debugVars = emptyList()
+                        js("CP.clearDebugLine()")
+                        statusLine = "调试已中断"
+                        if (serialOpen) startSerialReader()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun finishAfterDetach(reason: String) {
+        debugger = null
+        debugDetachReq.set(false)
+        ui {
+            if (debugActive) {
+                debugActive = false
+                debugPaused = false
+                debugBusy = false
+                debugLine = 0
+                debugVars = emptyList()
+                debugStack = emptyList()
+                debugFunc = ""
+                debugFileRel = null
+                debugPc = 0L
+                debugReason = reason
+                debugPrep = ""
+                js("CP.clearDebugLine()")
+                statusLine = reason
+            }
+            if (serialOpen) startSerialReader()
+        }
+    }
+
+    private fun detachOnWorker(reason: String) {
+        try {
+            debugger?.detach()
+        } catch (_: Throwable) {
+        }
+        finishAfterDetach(reason)
+    }
 
     fun startDebug() {
         if (debugActive) {
             toast = "调试已经在跑"
             return
         }
-        if (!serialOpen) {
+        val p = project ?: run {
+            toast = "先打开一个工程"
+            return
+        }
+        if (!serialOpen || conn == null) {
             toast = "先连上 USB 串口"
             return
         }
-        val dir = File(App.ctx.filesDir, "openocd")
-        val bin = File(dir, "openocd")
-        if (!bin.isFile) {
-            toast = "缺少 openocd（files/openocd/openocd）"
+        val elfFile = com.espforge.ide.run.PanicDecoder.findElf(p.dir) ?: run {
+            toast = "找不到 build/*.elf，先点构建再调试"
             return
         }
+        val targetChip = projectTarget(p.dir)?.takeIf { it == "esp32" || it == "esp32s3" } ?: chip
+        debugDetachReq.set(false)
         bottomTab = DEBUG_TAB
         showTerminal = true
-        flashBuf.setLength(0)
-        flashLog = ""
+        debugActive = true
+        debugPaused = false
+        debugBusy = true
+        debugReason = "正在准备调试…"
+        debugPrep = "正在准备调试…"
+        debugNotice = ""
+        debugLine = 0
+        debugVars = emptyList()
+        debugStack = emptyList()
+        debugFunc = ""
+        debugFileRel = null
+        debugPc = 0L
+        js("CP.clearDebugLine()")
+        // 串口读线程会抢走 gdbstub 的包：调试期间由 RSP 客户端独占串口
         stopSerialReader()
-        Thread({
+        val c = conn ?: return
+        try {
+            c.drain()
+        } catch (_: Throwable) {
+        }
+        val elfInfo = com.espforge.ide.run.ElfDebugInfo(targetChip, elfFile, p.dir)
+        debugExec.execute {
             try {
-                val info = com.espforge.ide.serial.UsbSerial.list(activity).firstOrNull()
-                    ?: throw IllegalStateException("没有检测到 USB 设备")
-                val latch = java.util.concurrent.CountDownLatch(1)
-                var granted = false
-                com.espforge.ide.serial.UsbSerial.requestPermission(activity, info.device) { ok ->
-                    granted = ok
-                    latch.countDown()
-                }
-                latch.await(12, java.util.concurrent.TimeUnit.SECONDS)
-                if (!granted) throw IllegalStateException("没有 USB 权限")
-
-                // 1) 先把 USB-JTAG 暴露成 remote_bitbang
-                val bb = com.espforge.ide.serial.RemoteBitbang(activity, info.device, 5557) { line ->
-                    ui { appendFlash(line) }
-                }
-                if (!bb.start()) throw IllegalStateException("remote_bitbang 启动失败")
-                bitbang = bb
-                ui { appendFlash("remote_bitbang 已监听 127.0.0.1:5557") }
-
-                // 2) 再拉 OpenOCD，让它连本地 remote_bitbang
-                File(dir, "bb.cfg").writeText(
-                    "adapter driver remote_bitbang\n" +
-                        "remote_bitbang host 127.0.0.1\n" +
-                        "remote_bitbang port 5557\n"
+                ui { if (debugActive) debugPrep = "加载调试信息…" }
+                elfInfo.prepare { msg -> ui { if (debugActive) debugPrep = msg } }
+                ui { if (debugActive) debugPrep = "等待板子响应（Ctrl+C）…" }
+                val dbg = com.espforge.ide.run.EspDebugger(
+                    io = com.espforge.ide.run.SerialRspIo(c),
+                    elf = elfInfo,
+                    listener = object : com.espforge.ide.run.DebugListener {
+                        override fun onTargetOutput(text: String) {
+                            android.util.Log.i("EspForgeDebug", text)
+                        }
+                    },
+                    isDetachRequested = { debugDetachReq.get() },
                 )
-                val pb = ProcessBuilder(
-                    bin.absolutePath,
-                    // S3 的 cfg 支持单核模式：默认 0x03 会去连 cpu1，而 cpu1 常常检不出来
-                    "-c", "set _ONLYCPU 1",
-                    "-f", "bb.cfg",
-                    "-f", "target/esp32s3.cfg",
-                )
-                    .directory(dir)
-                    .redirectErrorStream(true)
-                pb.environment()["OPENOCD_SCRIPTS"] = File(dir, "tcl").absolutePath
-                val p = pb.start()
-                openocdProc = p
-                ui {
-                    debugActive = true
-                    debugPaused = false
-                    debugPrep = "OpenOCD 已启动，等待 gdb 连接"
-                    statusLine = "调试：OpenOCD 已启动"
-                }
-                p.inputStream.bufferedReader().forEachLine { line ->
-                    ui { appendFlash("[ocd] $line") }
-                    if (line.contains("Listening on port 3333")) {
-                        ui { debugPrep = "gdb server 就绪（127.0.0.1:3333）" }
+                debugger = dbg
+                val ok = dbg.attach()
+                if (!ok) {
+                    debugger = null
+                    if (debugDetachReq.get()) {
+                        finishAfterDetach("已停止调试")
+                    } else {
+                        ui {
+                            debugActive = false
+                            debugPaused = false
+                            debugBusy = false
+                            debugReason = "板子没有响应 gdbstub"
+                            debugNotice = "确认三点：\n" +
+                                "1) 固件已烧录，且 sdkconfig 打开了 CONFIG_ESP_SYSTEM_GDBSTUB_RUNTIME=y（新建工程默认已开，改完要重新构建烧录）\n" +
+                                "2) 调试串口是 UART（CH340/CP210x）；ESP32-S3 原生 USB-Serial/JTAG 在 IDF 5.2 不支持运行时 Ctrl+C 进入\n" +
+                                "3) 板子此刻在运行用户固件，不是下载模式"
+                            statusLine = "调试启动失败"
+                            toast = "板子没有响应 gdbstub"
+                            if (serialOpen) startSerialReader()
+                        }
                     }
+                    return@execute
                 }
-                val code = p.waitFor()
+                if (debugDetachReq.get()) {
+                    dbg.detach()
+                    finishAfterDetach("已停止调试")
+                    return@execute
+                }
+                // 刚 attach 时目标停着：先下发编辑器里的断点，再展示当前位置
+                val sync = try {
+                    dbg.syncBreakpoints(snapshotBreakpoints())
+                } catch (_: Throwable) {
+                    null
+                }
+                val info = dbg.pauseNow()
                 ui {
-                    debugActive = false
-                    debugPaused = false
-                    appendFlash("[ocd] 退出码 $code")
+                    if (debugActive && !debugDetachReq.get()) applyPauseUi(info, sync)
                 }
             } catch (t: Throwable) {
-                ui {
-                    debugActive = false
-                    appendFlash("! 调试启动失败：" + (t.message ?: "未知错误"))
+                try {
+                    debugger?.detach()
+                } catch (_: Throwable) {
                 }
-            } finally {
-                ui { if (serialOpen) startSerialReader() }
+                debugger = null
+                val msg = t.message ?: "未知错误"
+                if (debugDetachReq.get()) {
+                    finishAfterDetach("已停止调试")
+                } else {
+                    ui {
+                        debugActive = false
+                        debugPaused = false
+                        debugBusy = false
+                        debugReason = "调试启动失败"
+                        debugNotice = msg
+                        statusLine = "调试启动失败"
+                        toast = "调试启动失败：$msg"
+                        if (serialOpen) startSerialReader()
+                    }
+                }
             }
-        }, "openocd").start()
+        }
     }
 
-    fun debugContinue() {}
-    fun debugStepOver() {}
-    fun debugStepInto() {}
-    fun debugStepOut() {}
+    fun debugContinue() {
+        if (!(debugActive && debugPaused && !debugBusy)) return
+        debugPaused = false
+        debugBusy = true
+        debugReason = "运行中…"
+        debugPrep = "运行中…"
+        debugLine = 0
+        js("CP.clearDebugLine()")
+        runDebugAction { it.continueAndWait() }
+    }
+
+    fun debugStepOver() {
+        if (!(debugActive && debugPaused && !debugBusy)) return
+        debugBusy = true
+        debugReason = "单步…"
+        runDebugAction { it.stepOverAndWait() }
+    }
+
+    fun debugStepInto() {
+        if (!(debugActive && debugPaused && !debugBusy)) return
+        debugBusy = true
+        debugReason = "单步进入…"
+        runDebugAction { it.stepIntoAndWait() }
+    }
+
+    fun debugStepOut() {
+        if (!(debugActive && debugPaused && !debugBusy)) return
+        debugBusy = true
+        debugReason = "跳出…"
+        runDebugAction { it.stepOutAndWait() }
+    }
+
     fun debugStop() {
-        try {
-            openocdProc?.destroy()
-        } catch (_: Throwable) {
-        }
-        openocdProc = null
-        try {
-            bitbang?.stop()
-        } catch (_: Throwable) {
-        }
-        bitbang = null
-        debugActive = false
-        debugPaused = false
+        if (!debugActive) return
+        if (debugDetachReq.get()) return
+        debugDetachReq.set(true)
+        val wasPaused = debugPaused
+        debugBusy = true
         debugReason = "已停止"
-        statusLine = "调试已停止"
+        debugPrep = "正在停止…"
+        if (!wasPaused) {
+            // 运行中/启动中：发 Ctrl+C 打断目标，等待中的工作线程会带着停止包返回并脱离
+            debugger?.interrupt()
+        } else {
+            debugExec.execute { detachOnWorker("已停止调试") }
+        }
     }
+
     fun endDebug(message: String) {
+        if (!debugActive && debugger == null) {
+            debugReason = message
+            return
+        }
+        debugDetachReq.set(true)
+        try {
+            debugger?.interrupt()
+        } catch (_: Throwable) {
+        }
         debugActive = false
         debugPaused = false
+        debugBusy = false
+        debugLine = 0
+        debugVars = emptyList()
+        debugStack = emptyList()
+        debugFunc = ""
+        debugFileRel = null
+        debugPc = 0L
         debugReason = message
+        debugPrep = ""
+        js("CP.clearDebugLine()")
+        debugExec.execute {
+            try {
+                debugger?.detach()
+            } catch (_: Throwable) {
+            }
+            debugger = null
+            debugDetachReq.set(false)
+            ui { if (serialOpen) startSerialReader() }
+        }
     }
+
+    /**
+     * 调试信息自检（无串口/无板子也能查问题）：
+     *   adb shell am start -n <pkg>/com.espforge.ide.MainActivity --ez dbgself true
+     * 日志 tag：EspForgeDebugTest
+     */
+    fun debugSelfTest() {
+        val p = project ?: run { toast = "先打开一个工程"; return }
+        val elf = com.espforge.ide.run.PanicDecoder.findElf(p.dir) ?: run {
+            toast = "找不到 build/*.elf"; return
+        }
+        val targetChip = projectTarget(p.dir)?.takeIf { it == "esp32" || it == "esp32s3" } ?: chip
+        Thread({
+            val tag = "EspForgeDebugTest"
+            try {
+                val info = com.espforge.ide.run.ElfDebugInfo(targetChip, elf, p.dir)
+                info.prepare { msg -> android.util.Log.i(tag, "prepare: $msg") }
+                val mainRel = "main/main.c"
+                var found: Long? = null
+                for (ln in 6..17) {
+                    val a = info.addressOfLine(mainRel, ln)
+                    android.util.Log.i(tag, "line $ln -> ${a?.let { "0x%08x".format(it) } ?: "null"}")
+                    if (ln == 9 || (found == null && a != null && ln == 8)) found = a
+                }
+                val addr = info.addressOfLine(mainRel, 8) ?: found
+                if (addr != null) {
+                    val pos = info.symbolize(addr)
+                    android.util.Log.i(tag, "symbolize(0x%08x) -> func=%s rel=%s line=%d".format(
+                        addr, pos?.func, pos?.relPath, pos?.line ?: 0))
+                    val regs = IntArray(35)
+                    regs[0] = addr.toInt()
+                    regs[2] = 0x3ffc0000.toInt() // a1
+                    regs[3] = 5 // a2
+                    regs[4] = 7 // a3
+                    regs[9] = 12 // a8
+                    val stack = byteArrayOf(5, 0, 0, 0, 7, 0, 0, 0)
+                    val mem: (Long, Int) -> ByteArray? = { a, len ->
+                        val off = (a - 0x3ffc0000L).toInt()
+                        if (off < 0 || off + len > stack.size) null else stack.copyOfRange(off, off + len)
+                    }
+                    val vars = info.variablesAt(addr, regs, mem)
+                    android.util.Log.i(tag, "vars -> $vars")
+                    val dis = info.disassemble(addr, 16)
+                    android.util.Log.i(tag, "disasm -> ${dis.take(4).joinToString(" | ") { "%x %s %s".format(it.addr, it.mnemonic, it.operands) }}")
+                    android.util.Log.i(tag, "callRet(0x%08x) -> %s".format(addr, info.callReturnAddress(addr)))
+                    ui {
+                        bottomTab = DEBUG_TAB
+                        showTerminal = true
+                        debugActive = false
+                        debugReason = "调试信息自检"
+                        debugNotice = "line8=${addr?.let { "0x%08x".format(it) } ?: "null"} · ${pos?.func} ${pos?.relPath}:${pos?.line} · vars=$vars"
+                    }
+                }
+            } catch (t: Throwable) {
+                android.util.Log.e(tag, "FAIL", t)
+                ui { debugNotice = "自检失败：${t.message}" }
+            }
+        }, "dbg-selftest").start()
+    }
+
+    /** Activity 销毁时收尾：尽量脱离 gdbstub，别把硬件断点留在目标上 */
+    fun shutdown() {
+        try {
+            debugDetachReq.set(true)
+            debugger?.let { d ->
+                try {
+                    d.detach()
+                } catch (_: Throwable) {
+                }
+            }
+            debugger = null
+        } catch (_: Throwable) {
+        }
+        try {
+            debugExec.shutdownNow()
+        } catch (_: Throwable) {
+        }
+        try {
+            session.close()
+        } catch (_: Throwable) {
+        }
+    }
+
     // ------------------------------------------------------------------ git
 
     var gitRepo by mutableStateOf(false)
@@ -1418,6 +1828,7 @@ class IdeController(private val activity: MainActivity) {
     }
 
     fun disconnectSerial() {
+        if (debugActive) endDebug("串口已断开")
         stopSerialReader()
         try {
             conn?.close()
@@ -1431,6 +1842,9 @@ class IdeController(private val activity: MainActivity) {
 
     private fun startSerialReader() {
         val c = conn ?: return
+        if (!serialOpen) return
+        val old = serialThread
+        if (old != null && old.isAlive) return
         serialStop = false
         serialThread = Thread({
             while (!serialStop && c.isOpen) {

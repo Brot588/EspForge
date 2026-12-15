@@ -1,240 +1,360 @@
 package com.espforge.ide.run
 
 /**
- * 极简 DWARF 解析：从 `llvm-dwarfdump --debug-info` 的文本里取出
- * 函数范围、帧基址寄存器和局部变量的位置/类型。
+ * DWARF 变量取值与格式化（纯 Kotlin，可单测）。
+ *
+ * 输入：DwarfInfo（类型/函数）+ LocationLists + FrameTable + 当前寄存器 + 读内存回调。
+ * 只实现 C 变量最常见的子集：fbreg / breg / reg / addr / lit / const / plus / stack_value /
+ * deref / plus_uconst，以及 typedef/const/volatile/指针/数组/结构体/枚举。
  */
-data class DwarfLocation(
-    val kind: String,      // fbreg / reg / breg / addr
-    val reg: Int,
-    val offset: Int,
-    val addr: Long,
-)
 
-data class DwarfVar(
-    val name: String,
-    val location: DwarfLocation,
-    val typeName: String,
-    val typeOffset: Long = 0,
-)
-
-data class DwarfMember(
-    val name: String,
-    val offset: Int,
-    val typeOffset: Long,
-)
-
-data class DwarfType(
-    val offset: Long,
-    val tag: String,
-    val name: String,
-    val byteSize: Int,
-    val ref: Long,
-    val members: List<DwarfMember>,
-    val count: Int,
-)
-
-data class DwarfFunc(
-    val name: String,
-    val low: Long,
-    val high: Long,
-    val frameBaseReg: Int,
-    val vars: List<DwarfVar>,
-    val declFile: String = "",
-)
-
-class DwarfInfo(
-    private val funcs: List<DwarfFunc>,
-    private val types: Map<Long, DwarfType> = emptyMap(),
-) {
-
-    fun typeAt(offset: Long): DwarfType? = types[offset]
-
-    fun baseTypeByName(name: String): DwarfType? =
-        types.values.firstOrNull { it.name == name && it.tag == "DW_TAG_base_type" }
-    fun at(addr: Long): DwarfFunc? =
-        funcs.firstOrNull { addr >= it.low && addr < it.high }
-
-    fun all(): List<DwarfFunc> = funcs
+sealed class ValueRef {
+    data class InMemory(val addr: Long) : ValueRef()
+    data class InRegister(val value: Long) : ValueRef()
+    data class Constant(val value: Long) : ValueRef()
+    data object Unavailable : ValueRef()
 }
 
-object DwarfParser {
+class DwarfValues(
+    private val info: DwarfInfo,
+    private val locLists: LocationLists,
+    private val frames: FrameTable,
+) {
 
-    private class Die(
-        val offset: Long,
-        val tag: String,
-        val indent: Int,
-        val attrs: MutableMap<String, String> = mutableMapOf(),
-        val children: MutableList<Die> = mutableListOf(),
-    )
+    /** 取当前函数的所有局部变量/形参并格式化。返回 (名字, 显示值)。 */
+    fun variables(
+        func: DwarfFunc,
+        pc: Long,
+        regs: IntArray,
+        readMem: (Long, Int) -> ByteArray?,
+    ): List<Pair<String, String>> {
+        val cfa = frames.cfaAt(pc, regs) ?: 0L
+        val frameBase = evalFrameBase(func.frameBase, cfa, regs, readMem)
+        val out = ArrayList<Pair<String, String>>()
+        for (v in func.vars) {
+            val text = try {
+                formatVariable(v, pc, regs, cfa, frameBase, readMem)
+            } catch (_: Throwable) {
+                "<无法读取>"
+            }
+            out.add(v.name to text)
+        }
+        return out
+    }
 
-    private val dieRe = Regex("""^\s*0x([0-9a-fA-F]+):\s+(DW_TAG_\w+)\s*$""")
-    private val attrRe = Regex("""^\s+DW_AT_(\w+)\s+\((.*)\)\s*$""")
+    private fun formatVariable(
+        v: DwarfVar,
+        pc: Long,
+        regs: IntArray,
+        cfa: Long,
+        frameBase: Long?,
+        readMem: (Long, Int) -> ByteArray?,
+    ): String {
+        val loc = v.location ?: return "<已优化>"
+        val ops: List<DwarfOp> = when {
+            loc.expr != null -> loc.expr
+            loc.listOffset != null -> locLists.exprAt(loc.listOffset, pc)
+                ?: return "<当前 PC 无位置>"
+            loc.constRaw != null -> {
+                val n = parseConstText(loc.constRaw) ?: return "<已优化>"
+                return formatValue(v.typeOffset, ValueRef.Constant(n), 0, readMem)
+            }
+            else -> return "<已优化>"
+        }
 
-    fun parse(text: String): DwarfInfo {
-        val root = Die(-1, "root", -1)
-        val stack = ArrayDeque<Die>()
-        stack.addLast(root)
-        for (raw in text.lineSequence()) {
-            val line = raw.trimEnd()
-            if (line.isEmpty()) continue
-            val dieMatch = dieRe.find(line)
-            if (dieMatch != null) {
-                val indent = line.indexOf("DW_TAG_")
-                val die = Die(dieMatch.groupValues[1].toLong(16), dieMatch.groupValues[2], indent)
-                while (stack.size > 1 && stack.last().indent >= indent) stack.removeLast()
-                stack.last().children.add(die)
-                stack.addLast(die)
+        val ref = evalExpr(ops, cfa, frameBase, regs, readMem)
+        if (ref === ValueRef.Unavailable) return "<无法计算>"
+        return formatValue(v.typeOffset, ref, 0, readMem)
+    }
+
+    private fun parseConstText(raw: String): Long? {
+        var t = raw.trim().substringBefore(' ')
+        val neg = t.startsWith("-")
+        if (neg) t = t.substring(1)
+        val v = if (t.startsWith("0x", ignoreCase = true)) t.substring(2).toLongOrNull(16) else t.toLongOrNull()
+        return if (v == null) null else if (neg) -v else v
+    }
+
+    private fun regOf(regs: IntArray, dwarfReg: Int): Long {
+        // gdbstub g 包：word[0]=pc，word[1]=a0 …；DWARF 的 rN 就是 aN
+        val idx = dwarfReg + 1
+        return if (idx in regs.indices) regs[idx].toLong() and 0xffffffffL else 0L
+    }
+
+    private fun evalFrameBase(
+        expr: List<DwarfOp>?,
+        cfa: Long,
+        regs: IntArray,
+        readMem: (Long, Int) -> ByteArray?,
+    ): Long? {
+        val ops = expr ?: return cfa
+        if (ops.size == 1) {
+            return when (val op = ops[0]) {
+                is DwarfOp.Cfa -> cfa
+                is DwarfOp.Reg -> regOf(regs, op.reg)
+                is DwarfOp.Breg -> regOf(regs, op.reg) + op.off
+                else -> null
+            }
+        }
+        val r = evalExpr(ops, cfa, null, regs, readMem)
+        return when (r) {
+            is ValueRef.InMemory -> r.addr
+            is ValueRef.InRegister -> r.value
+            is ValueRef.Constant -> r.value
+            else -> null
+        }
+    }
+
+    private fun evalExpr(
+        ops: List<DwarfOp>,
+        cfa: Long,
+        frameBase: Long?,
+        regs: IntArray,
+        readMem: (Long, Int) -> ByteArray?,
+    ): ValueRef {
+        val stack = ArrayList<Long>()
+        var regResult: Int? = null
+        var stackValue = false
+
+        fun pop(): Long = if (stack.isNotEmpty()) stack.removeAt(stack.size - 1) else 0L
+
+        for (op in ops) {
+            when (op) {
+                is DwarfOp.Cfa -> stack.add(cfa)
+                is DwarfOp.Fbreg -> {
+                    val fb = frameBase ?: return ValueRef.Unavailable
+                    stack.add(fb + op.off)
+                }
+                is DwarfOp.Breg -> stack.add(regOf(regs, op.reg) + op.off)
+                is DwarfOp.Reg -> regResult = op.reg
+                is DwarfOp.Addr -> stack.add(op.addr)
+                is DwarfOp.Lit -> stack.add(op.value)
+                is DwarfOp.Const -> stack.add(op.value)
+                is DwarfOp.PlusUconst -> {
+                    if (stack.isEmpty()) return ValueRef.Unavailable
+                    stack[stack.size - 1] = stack[stack.size - 1] + op.value
+                }
+                is DwarfOp.Deref -> {
+                    if (stack.isEmpty()) return ValueRef.Unavailable
+                    val addr = pop()
+                    val b = readMem(addr, 4) ?: return ValueRef.Unavailable
+                    if (b.size < 4) return ValueRef.Unavailable
+                    stack.add(leUnsigned(b, 4))
+                }
+                is DwarfOp.Plus -> {
+                    if (stack.size < 2) return ValueRef.Unavailable
+                    val b = pop()
+                    val a = pop()
+                    stack.add(a + b)
+                }
+                is DwarfOp.Minus -> {
+                    if (stack.size < 2) return ValueRef.Unavailable
+                    val b = pop()
+                    val a = pop()
+                    stack.add(a - b)
+                }
+                is DwarfOp.StackValue -> stackValue = true
+                is DwarfOp.Unknown -> return ValueRef.Unavailable
+            }
+        }
+        if (stackValue) {
+            if (stack.isEmpty()) return ValueRef.Unavailable
+            return ValueRef.Constant(stack.last())
+        }
+        if (regResult != null && stack.isEmpty()) {
+            return ValueRef.InRegister(regOf(regs, regResult))
+        }
+        if (stack.isEmpty()) return ValueRef.Unavailable
+        return ValueRef.InMemory(stack.last())
+    }
+
+    // ------------------------------------------------------------ 按类型格式化
+
+    private fun resolve(typeOffset: Long): DwarfType? {
+        var off = typeOffset
+        var guard = 0
+        while (guard++ < 24) {
+            val t = info.typeAt(off) ?: return null
+            if (t.tag == "DW_TAG_typedef" || t.tag == "DW_TAG_const_type" ||
+                t.tag == "DW_TAG_volatile_type" || t.tag == "DW_TAG_restrict_type" ||
+                t.tag == "DW_TAG_atomic_type"
+            ) {
+                if (t.ref == 0L) return t
+                off = t.ref
                 continue
             }
-            val attr = attrRe.find(line)
-            if (attr != null && stack.size > 1) {
-                stack.last().attrs[attr.groupValues[1]] = attr.groupValues[2]
-            }
-        }
-
-        val funcs = ArrayList<DwarfFunc>()
-        collectFunctions(root, funcs)
-        val types = HashMap<Long, DwarfType>()
-        collectTypes(root, types)
-        return DwarfInfo(funcs, types)
-    }
-
-    private fun collectFunctions(die: Die, out: MutableList<DwarfFunc>) {
-        for (child in die.children) {
-            if (child.tag == "DW_TAG_subprogram") {
-                val low = hex(child.attrs["low_pc"])
-                val high = highPc(child.attrs)
-                if (low != null && high != null && high > low) {
-                    val frameBase = frameBaseReg(child.attrs["frame_base"])
-                    val vars = ArrayList<DwarfVar>()
-                    collectVars(child, vars)
-                    out.add(
-                        DwarfFunc(
-                            name = str(child.attrs["name"]) ?: "?",
-                            low = low,
-                            high = high,
-                            frameBaseReg = frameBase,
-                            vars = vars,
-                            declFile = str(child.attrs["decl_file"]) ?: "",
-                        )
-                    )
-                }
-                // 子程序内部可能还有嵌套函数，继续递归但不要重复收变量
-                collectFunctions(child, out)
-            } else {
-                collectFunctions(child, out)
-            }
-        }
-    }
-
-    private fun collectVars(die: Die, out: MutableList<DwarfVar>) {
-        for (child in die.children) {
-            when (child.tag) {
-                "DW_TAG_variable", "DW_TAG_formal_parameter" -> {
-                    val name = str(child.attrs["name"]) ?: continue
-                    val loc = parseLocation(child.attrs["location"]) ?: continue
-                    val typeName = typeName(child.attrs["type"]) ?: "int"
-                    out.add(DwarfVar(name, loc, typeName, typeOffset(child.attrs["type"])))
-                }
-                "DW_TAG_subprogram" -> {
-                    // 嵌套函数单独处理
-                }
-                else -> collectVars(child, out)
-            }
-        }
-    }
-
-    private fun typeOffset(raw: String?): Long {
-        if (raw == null) return 0
-        val token = raw.trim().substringBefore(' ').substringBefore('\t')
-        return token.removePrefix("0x").toLongOrNull(16) ?: 0
-    }
-
-    private fun collectTypes(die: Die, out: MutableMap<Long, DwarfType>) {
-        val tag = die.tag
-        if (tag.startsWith("DW_TAG_") && (
-                tag == "DW_TAG_structure_type" || tag == "DW_TAG_class_type" ||
-                    tag == "DW_TAG_union_type" || tag == "DW_TAG_base_type" ||
-                    tag == "DW_TAG_pointer_type" || tag == "DW_TAG_reference_type" ||
-                    tag == "DW_TAG_typedef" || tag == "DW_TAG_const_type" ||
-                    tag == "DW_TAG_array_type"
-                )
-        ) {
-            val members = ArrayList<DwarfMember>()
-            var count = 0
-            for (c in die.children) {
-                if (c.tag == "DW_TAG_member") {
-                    val off = dieOffset(c.attrs["data_member_location"])
-                    members.add(DwarfMember(str(c.attrs["name"]) ?: "?", off, typeOffset(c.attrs["type"])))
-                } else if (c.tag == "DW_TAG_subrange_type") {
-                    count = hex(c.attrs["count"])?.toInt() ?: 0
-                }
-            }
-            out[die.offset] = DwarfType(
-                offset = die.offset,
-                tag = tag,
-                name = str(die.attrs["name"]) ?: "",
-                byteSize = hex(die.attrs["byte_size"])?.toInt() ?: 0,
-                ref = typeOffset(die.attrs["type"]),
-                members = members,
-                count = count,
-            )
-        }
-        for (c in die.children) collectTypes(c, out)
-    }
-
-    private fun dieOffset(raw: String?): Int {
-        if (raw == null) return 0
-        Regex("0x([0-9a-fA-F]+)").find(raw)?.let { return it.groupValues[1].toLongOrNull(16)?.toInt() ?: 0 }
-        Regex("\\d+").find(raw)?.let { return it.value.toIntOrNull() ?: 0 }
-        return 0
-    }
-
-    private fun highPc(attrs: Map<String, String>): Long? {
-        val raw = attrs["high_pc"] ?: return null
-        return hex(raw)
-    }
-
-    private fun hex(raw: String?): Long? {
-        if (raw == null) return null
-        val token = raw.trim().substringBefore(' ').substringBefore('\t')
-        return token.removePrefix("0x").toLongOrNull(16)
-    }
-
-    private fun str(raw: String?): String? {
-        if (raw == null) return null
-        val m = Regex("\"(.*)\"").find(raw) ?: return null
-        return m.groupValues[1]
-    }
-
-    private fun typeName(raw: String?): String? {
-        if (raw == null) return null
-        return Regex("\"(.*)\"").find(raw)?.groupValues?.get(1)
-    }
-
-    private fun frameBaseReg(raw: String?): Int {
-        if (raw == null) return 29
-        val m = Regex("DW_OP_reg(\\d+)").find(raw)
-        if (m != null) return m.groupValues[1].toInt()
-        // DW_OP_call_frame_cfa：aarch64 上 CFA ≈ x29 + 16，用 x29 近似
-        return 29
-    }
-
-    private fun parseLocation(raw: String?): DwarfLocation? {
-        if (raw == null) return null
-        Regex("DW_OP_fbreg\\s*([+-]?\\d+)").find(raw)?.let {
-            return DwarfLocation("fbreg", 0, it.groupValues[1].toInt(), 0)
-        }
-        Regex("DW_OP_breg(\\d+)\\s*\\S*?([+-]\\d+)").find(raw)?.let {
-            return DwarfLocation("breg", it.groupValues[1].toInt(), it.groupValues[2].toInt(), 0)
-        }
-        Regex("DW_OP_reg(\\d+)").find(raw)?.let {
-            return DwarfLocation("reg", it.groupValues[1].toInt(), 0, 0)
-        }
-        Regex("DW_OP_addr\\s*0x([0-9a-fA-F]+)").find(raw)?.let {
-            return DwarfLocation("addr", 0, 0, it.groupValues[1].toLong(16))
+            return t
         }
         return null
+    }
+
+    private fun readMemAt(
+        ref: ValueRef,
+        size: Int,
+        readMem: (Long, Int) -> ByteArray?,
+    ): ByteArray? {
+        return when (ref) {
+            is ValueRef.InMemory -> readMem(ref.addr, size)
+            is ValueRef.InRegister -> leBytesOf(ref.value, size)
+            is ValueRef.Constant -> leBytesOf(ref.value, size)
+            else -> null
+        }
+    }
+
+    private fun leBytesOf(value: Long, size: Int): ByteArray {
+        val out = ByteArray(size)
+        for (i in 0 until size) out[i] = ((value ushr (8 * i)) and 0xff).toByte()
+        return out
+    }
+
+    private fun leUnsigned(b: ByteArray, n: Int): Long {
+        var v = 0L
+        for (i in 0 until minOf(n, b.size)) v = v or ((b[i].toLong() and 0xff) shl (8 * i))
+        return v
+    }
+
+    private fun signedOf(v: Long, size: Int): Long {
+        return when (size) {
+            1 -> v.toByte().toLong()
+            2 -> v.toShort().toLong()
+            4 -> v.toInt().toLong()
+            else -> v
+        }
+    }
+
+    private fun unsignedOf(v: Long, size: Int): String {
+        return when (size) {
+            1 -> (v and 0xffL).toString()
+            2 -> (v and 0xffffL).toString()
+            4 -> (v and 0xffffffffL).toString()
+            else -> java.lang.Long.toUnsignedString(v)
+        }
+    }
+
+    private fun hexBytes(b: ByteArray): String =
+        b.joinToString(" ") { "%02x".format(it.toInt() and 0xff) }
+
+    fun formatValue(
+        typeOffset: Long,
+        ref: ValueRef,
+        depth: Int,
+        readMem: (Long, Int) -> ByteArray?,
+    ): String {
+        if (ref === ValueRef.Unavailable) return "<无法计算>"
+        val t = resolve(typeOffset)
+        if (t == null) {
+            val b = readMemAt(ref, 4, readMem) ?: return "<无法读取>"
+            return "0x" + b.reversed().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        }
+        when (t.tag) {
+            "DW_TAG_base_type" -> {
+                val size = t.byteSize.coerceIn(1, 8)
+                val bytes = readMemAt(ref, size, readMem) ?: return "<无法读取>"
+                if (bytes.size < size) return "<读取失败>"
+                val v = leUnsigned(bytes, size)
+                val enc = t.encoding
+                return when {
+                    enc.contains("float") -> when (size) {
+                        4 -> java.lang.Float.intBitsToFloat(v.toInt()).toString()
+                        8 -> java.lang.Double.longBitsToDouble(v).toString()
+                        else -> v.toString()
+                    }
+                    enc.contains("boolean") -> if (v != 0L) "true" else "false"
+                    enc.contains("unsigned") -> unsignedOf(v, size)
+                    enc.contains("signed") || enc.contains("enum") -> signedOf(v, size).toString()
+                    else -> signedOf(v, size).toString()
+                }
+            }
+            "DW_TAG_pointer_type", "DW_TAG_reference_type", "DW_TAG_rvalue_reference_type" -> {
+                val bytes = readMemAt(ref, 4, readMem) ?: return "<无法读取>"
+                if (bytes.size < 4) return "<读取失败>"
+                val addr = leUnsigned(bytes, 4)
+                if (addr == 0L) return "0x00000000 (NULL)"
+                val pt = if (t.ref != 0L) resolve(t.ref) else null
+                val isChar = pt?.tag == "DW_TAG_base_type" && pt.byteSize == 1 && pt.encoding.contains("char")
+                if (isChar && depth < 4) {
+                    val raw = readMem(addr, 48) ?: ByteArray(0)
+                    val sb = StringBuilder()
+                    for (b in raw) {
+                        val c = b.toInt() and 0xff
+                        if (c == 0) break
+                        sb.append(if (c in 32..126) c.toChar() else '.')
+                        if (sb.length >= 40) {
+                            sb.append('…')
+                            break
+                        }
+                    }
+                    return "0x%08x \"%s\"".format(addr, sb)
+                }
+                return "0x%08x".format(addr)
+            }
+            "DW_TAG_array_type" -> {
+                val base = if (t.ref != 0L) resolve(t.ref) else null
+                val count = t.count
+                val elemSize = base?.byteSize ?: 0
+                if (ref !is ValueRef.InMemory) return "<无法读取>"
+                if (count <= 0) return "[]"
+                val isChar = base?.tag == "DW_TAG_base_type" && base.byteSize == 1 &&
+                    base.encoding.contains("char")
+                if (isChar) {
+                    val raw = readMem(ref.addr, minOf(count, 64)) ?: ByteArray(0)
+                    val sb = StringBuilder()
+                    for (b in raw) {
+                        val c = b.toInt() and 0xff
+                        if (c == 0) break
+                        sb.append(
+                            when {
+                                c == '\n'.code -> "\\n"
+                                c == '\r'.code -> "\\r"
+                                c == '\t'.code -> "\\t"
+                                c == '"'.code -> "\\\""
+                                c in 32..126 -> c.toChar()
+                                else -> '.'
+                            }
+                        )
+                    }
+                    return "\"$sb\""
+                }
+                if (elemSize <= 0) return formatHex(ref, t.byteSize, readMem)
+                if (depth >= 3) return "[…]"
+                val shown = minOf(count, 12)
+                val parts = ArrayList<String>(shown + 1)
+                for (i in 0 until shown) {
+                    val mem = (readMem(ref.addr + i.toLong() * elemSize, elemSize) ?: ByteArray(0))
+                    if (mem.size < elemSize) break
+                    parts.add(formatValue(t.ref, ValueRef.InMemory(ref.addr + i.toLong() * elemSize), depth + 1, readMem))
+                }
+                if (count > shown) parts.add("…")
+                return "[" + parts.joinToString(", ") + "]"
+            }
+            "DW_TAG_structure_type", "DW_TAG_class_type", "DW_TAG_union_type" -> {
+                if (t.members.isEmpty() || ref !is ValueRef.InMemory) return formatHex(ref, t.byteSize, readMem)
+                if (depth >= 3) return "{…}"
+                val parts = ArrayList<String>()
+                for (m in t.members.take(16)) {
+                    val mv = ValueRef.InMemory(ref.addr + m.offset)
+                    val text = formatValue(m.typeOffset, mv, depth + 1, readMem)
+                    parts.add("${m.name} = $text")
+                }
+                return parts.joinToString(", ", "{ ", " }")
+            }
+            "DW_TAG_enumeration_type" -> {
+                val size = t.byteSize.coerceIn(1, 4)
+                val bytes = readMemAt(ref, size, readMem) ?: return "<无法读取>"
+                if (bytes.size < size) return "<读取失败>"
+                val v = leUnsigned(bytes, size)
+                val signedV = signedOf(v, size)
+                val name = t.enumerators.firstOrNull { it.second == signedV || (it.second and 0xffffffffL) == v }?.first
+                return if (name != null) "$name ($signedV)" else signedV.toString()
+            }
+            "DW_TAG_subroutine_type" -> return "<函数>"
+            else -> return formatHex(ref, t.byteSize, readMem)
+        }
+    }
+
+    private fun formatHex(ref: ValueRef, size: Int, readMem: (Long, Int) -> ByteArray?): String {
+        val n = if (size > 0 && size <= 16) size else 4
+        val b = readMemAt(ref, n, readMem) ?: return "<无法读取>"
+        return "0x" + b.reversed().joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
 }

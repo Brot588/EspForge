@@ -21,6 +21,7 @@
 | 终端面板 | ✅ 可用 | 真 PTY，有提示符，见第五节 |
 | 虚拟键盘 | ✅ 修好 | 终端里键盘不再挡住终端；编辑/搜索仍然不挤压编辑区 |
 | 烧录 / 串口 | ⚠️ 代码已写，未真机验证 | `serial/EspFlasher.kt` 自己实现 esptool ROM 协议 |
+| 断点调试 | ✅ 逻辑已实现（JVM 单测） | 串口 gdbstub：硬件断点/单步/局部变量/高亮跳转，见「九·七」 |
 
 ### 已验证（真机，删掉 `build/` 和 `sdkconfig` 后从零开始）
 
@@ -281,7 +282,7 @@ PREFIX=$P/tools/cmake             # Termux 版 cmake 靠它读 include/android/a
   **默认一律灰色剪影**（不传 tint），只有「正在发生 / 已激活」的状态才上色：
   构建中 = 红 ■、烧录中 = 琥珀 ⚡、串口已连接 = 红 ✕ 断开；不可用传 `enabled = false` 变暗灰。
   面板内部不要再放和头部重复的文字按钮。
-- 调试页目前只是说明页（串口 gdbstub 还没接线），不放只会弹「还没接入」的按钮。
+- 调试页：空闲时显示崩溃回溯 / 板子信息；**开始调试**后显示 gdbstub 会话（暂停原因 · 函数 · PC、可点击的 `文件:行`、局部变量列表、断点未生效提示），Dock 图标依次是 开始调试 / 继续 / 单步跳过 / 单步进入 / 跳出 / 停止调试（顺序和灰色剪影约定不变，开始调试需已连串口且已构建出 `build/*.elf`）。
 - **资源管理器顶部没有工程切换条**：工程切换只在顶栏工程菜单里（📁）。
   「更多」菜单里也不再有文件操作（新建/重命名/删除）——文件操作只在资源管理器里
   （工具条的 ＋ / 新建文件夹，或长按某一行出菜单）。
@@ -306,8 +307,11 @@ app/src/main/java/com/espforge/ide/
 ├─ MainActivity.kt    WebView 创建（编辑器/终端/串口）、资源包选择器、软键盘策略
 ├─ run/
 │   ├─ Toolchain.kt   资源包导入/整理/修补、glibc 垫片、IDF 环境变量、进程执行 ★
-│   ├─ GdbClient.kt   GDB RSP 客户端（调试用，未接入）
-│   └─ DwarfInfo.kt   DWARF 解析（未接入）
+│   ├─ GdbClient.kt   GDB RSP 客户端（串口字节流：包帧/校验/转义/超时/停止包）
+│   ├─ EspDebugger.kt 断点调试会话（Ctrl+C 进入、Z0 断点、单步/跳过/跳出、脱离）
+│   ├─ ElfDebugInfo.kt addr2line / readelf / objdump 查询（行表、DWARF、反汇编缓存）
+│   ├─ DebugDwarf.kt  行表 / 位置列表 / 栈帧 / DWARF info 解析（纯 Kotlin）
+│   └─ DwarfInfo.kt   DWARF 变量求值与格式化
 ├─ serial/
 │   ├─ UsbSerial.kt   UsbManager + usb-serial-for-android，DTR/RTS 复位时序
 │   └─ EspFlasher.kt  esptool ROM loader 协议（SLIP / FLASH_BEGIN|DATA|END）
@@ -380,7 +384,7 @@ $py -m esptool -p COM7 --no-stub --chip esp32s3 write-flash --flash-size 16MB 0x
 1. **烧录**：App 侧已补齐 `SPI_ATTACH` / `SPI_SET_PARAMS` / 关看门狗 / 5 参数 `FLASH_BEGIN`，
    待真机复验（板子插平板、adb 走无线）
 2. **串口面板**：`createSerialWebView` 的 AssetLoader 已补（以前会白屏），真机确认能出日志
-3. gdbstub 断点调试（复用 `GdbClient` + `DwarfInfo`）
+3. ~~gdbstub 断点调试~~ 已实现（见「九·七」）：`app/src/test` 有 14 项 JVM 单测覆盖协议/会话/DWARF；真机硬件联调待插板验证
 4. 资源包重新打包：把第四节的修补预先打进 zip（App 侧仍会幂等检查，双保险）
 5. 换一台 Android 设备复测：确认这份 seccomp 杀名单是华为的策略还是 Android 12 通用
 
@@ -440,3 +444,70 @@ Backtrace: 0x42009434:0x3fcebd40 0x4200a1c2:0x3fcebd60
 
 注意：地址必须是**带调试信息**的 ELF，即 `idf.py build` 产出的 `build/<工程>.elf`；
 如果用户清过 `build/` 就会解析不出来（面板会显示 `??`）。
+---
+
+## 九·七、断点调试（串口 gdbstub，2026-12-15 接入）
+
+不再依赖 OpenOCD（OpenOCD 那条路在非 root 平板上速度不够且会 SIGSEGV）。直接和 ESP-IDF 自带的
+`components/esp_gdbstub` 走 UART RSP。源码在资源包里：`esp-idf/components/esp_gdbstub/`。
+
+### 协议要点（都对照 5.2.5 源码 + JVM 假 gdbstub 验证过）
+
+- **进入**：串口写一个 `0x03`（Ctrl+C），`esp_gdbstub_getfifo()` 扫到后进调试循环，
+  发停止包 `$T00000005#..`（注意 signal 是 **8 位十六进制**，不是 GDB 常见的 2 位）；
+- **运行/单步**：发 `c` / `s` 之后 gdbstub **不按包帧**回，而是裸吐 `"OK"`；`s` 时先裸 `OK`，
+  单步完成再发 `$S05#..`。客户端读包时要把 `$` 之前的所有杂字节丢掉；
+- **断点**：`Z0,addr,kind` / `z0,addr,kind`，返回 `OK` 或 `E02`（槽满）；
+  `SOC_CPU_BREAKPOINTS_NUM` 对 ESP32 / ESP32-S3 都是 **2**（C3/C6 才有 8/4，本 App 不支持）；
+- **脱离**：`k` 让目标继续运行，但 **不会清 `bp_list`**！所以 `detach()` 必须先逐个 `z0` 清断点，
+  否则硬件断点留在芯片里，撤销调试后跑着跑着又会掉回 gdbstub；
+- **停止在断点上再按继续**：Xtensa 硬件断点在指令执行前命中，PC 停在断点地址时直接 `c` 会立刻重触发。
+  `EspDebugger.stepOffCurrentBreakpoints()` 按 GDB 的做法：摘掉该地址断点 → `s` 走一条 → 再把断点下回去；
+  所有 `c/s` 入口都先过这一步；
+- **单步跳过/进入/跳出**：gdbstub 没有 `vCont;s`/`next`/`finish`，只支持单指令 `s`。
+  - 单步进入：客户端循环 `s` 到 `lineKeyAt(pc)` 变化；
+  - 单步跳过：逐指令 `s`；遇到 `call*` 就在返回地址下 **临时断点**再 `c`（跳过整个被调函数，回到本行后继续走到行变化）。
+    2 个槽都被用户断点占满时退化为逐指令走进被调用函数直到回到返回地址；
+  - 跳出：取 a0（清掉高 2 位窗口增量）作返回地址，下临时断点后 `c`；
+- **寄存器 g 包**：每个寄存器 4 字节按小端拼十六进制（`gdbstub_hton` + `send_hex`），
+  word[0]=pc，word[1..16]=a0..a15，所以 `readRegisters` 要按小端 4 字节还原成 Int；
+- **内存 m 包**：按字节逐字节 hex，非法地址回 `E01`；变量/字符串读取走它。
+
+### 调试信息（工具链里只有 GNU binutils，没有 llvm-dwarfdump / gdb）
+
+`ElfDebugInfo` 调资源包里的 `xtensa-<chip>-elf-{addr2line,readelf,objdump}`（均已包 glibc 垫片，
+App 进程 seccomp 下可跑；on-device 自检 `adb shell am start -n <pkg>/com.espforge.ide.MainActivity --ez dbgself true`，
+日志 tag `EspForgeDebugTest`）：
+
+- 行号 ↔ 地址：`readelf --debug-dump=decodedline`（`Stmt` 的 `x` 列；同一地址多个 view 取最后一条）；
+  源文件路径经 `resolveSource()` 按工程内后缀匹配归一到工程相对路径（编辑器 `bpMap` 的 key 一致）；
+- 函数/变量/类型：解析 `readelf --debug-dump=info` 的 **GNU 文本格式**（DWARF 5；`DW_AT_high_pc` 是小整数时是长度）；
+- 位置列表：解析 `readelf --debug-dump=loc`（DWARF5 `.debug_loclists`，`views at ... for:` 的 offset 作为 list key；
+  `-Og` 下大量变量在列表里，不能只认内联块）；
+- CFA：解析 `readelf --debug-dump=frames` 的 `.debug_frame` 行（`DW_CFA_def_cfa(_register/_offset)` 逐步更新）；
+  `DW_OP_fbreg` = CFA + offset；DWARF 寄存器号 rN 对应 g 包 word[N+1]（r1=a1=sp，r2=a2…）；
+- 反汇编：`objdump -d --start-address=.. --stop-address=..` 按函数整段反汇编并缓存，用于判断当前指令是不是 `call*` 与指令长度；
+- 变量求值子集：fbreg/breg/reg/addr/lit/const/plus/plus_uconst/deref/stack_value，
+  `-O2` 的 `DW_OP_entry_value`/`DW_OP_piece` 显示为 `<无法计算>`（不崩）；类型支持 base/pointer/array/struct/union/typedef/enum；
+  `point_t p = { x = 5, y = 7 }` 这种嵌套结构在真机 ELF 自检里验证通过。
+
+### 编辑器断点同步
+
+- JS 仍是红点渲染端，但 **Kotlin 是断点真源**：JS `toggleBreakpoint` → `Android.breakpoints(path, linesJson)`
+  （注意 JS 的 `callAndroid` 只支持一个参数，这里直接调 `window.Android.breakpoints(a,b)`）；
+- Kotlin 打开文件 `CP.load` 后调 `CP.setBreakpoints(lines)` 把该文件断点推回去；暂停/恢复时
+  `applyPauseUi()` 打开对应文件并 `CP.setDebugLine(line,true)`（`revealLineInCenterIfOutsideViewport`）；
+- 暂停中改断点 → `debugExec` 上重新 `syncBreakpoints`；运行中改的断点在下次停下时统一同步；
+- 行里没有可执行代码 / 超过 2 个槽 → 面板 `debugNotice` 黄字提示，不静默丢弃。
+
+### 调试入口与边界
+
+- UI：底部「调试」面板，Dock 右侧 开始调试 / 继续 / 单步跳过（SkipNext）/ 单步进入（ArrowDownward）/
+  跳出（ArrowUpward）/ 停止调试；暂停时顶部显示 `原因 · 函数 · PC` + 可点击 `文件:行`，下面局部变量列表（默认面板高度可显示 4 项左右，可拖高）；
+- 运行中按停止：把 `debugDetachReq` 置 true 并写 `0x03` 打断目标；`waitForStop` 带取消宽限 1.5s
+  等停止包回来再脱离，避免残留停止包把后续 z0 回复顶错位；
+- **已知边界**：`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG` 时 IDF 5.2 的 `esp_gdbstub_getfifo()` 直接 `return 0; // TODO IDF-7264`，
+  所以 S3 原生 USB 串口 Console 下运行时 Ctrl+C 进不去（模板默认走 UART0，CH340/CP210x 可用）；
+  没有 `CONFIG_ESP_SYSTEM_GDBSTUB_RUNTIME=y` 的旧固件也进不去（启动失败会在面板给出三条排查提示）；
+- 测试：`gradle :app:testDebugUnitTest`（14 项：行表/CFA/位置列表/DWARF/变量求值 + 假 gdbstub 全流程）；
+  `debug` 构建带 `applicationIdSuffix ".dev"`，可与已装正式包（不同调试证书）共存。

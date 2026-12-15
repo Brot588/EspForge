@@ -985,20 +985,30 @@ private fun BottomDock(c: IdeController, panelHeight: Int) {
             } else if (c.bottomTab == DEBUG_TAB) {
                 DockAction(
                     Icons.Filled.BugReport,
-                    "开始调试",
+                    if (c.debugActive) "调试中" else "开始调试",
                     tint = if (c.debugActive) Color(0xFFE0B25C) else Muted,
-                    enabled = c.serialOpen,
+                    enabled = c.serialOpen && !c.debugActive,
                 ) { c.startDebug() }
                 DockAction(
                     Icons.Filled.PlayArrow,
                     "继续",
-                    enabled = c.debugActive && c.debugPaused,
+                    enabled = c.debugActive && c.debugPaused && !c.debugBusy,
                 ) { c.debugContinue() }
                 DockAction(
                     Icons.Filled.SkipNext,
-                    "单步",
-                    enabled = c.debugActive && c.debugPaused,
+                    "单步跳过",
+                    enabled = c.debugActive && c.debugPaused && !c.debugBusy,
                 ) { c.debugStepOver() }
+                DockAction(
+                    Icons.Filled.ArrowDownward,
+                    "单步进入",
+                    enabled = c.debugActive && c.debugPaused && !c.debugBusy,
+                ) { c.debugStepInto() }
+                DockAction(
+                    Icons.Filled.ArrowUpward,
+                    "跳出函数",
+                    enabled = c.debugActive && c.debugPaused && !c.debugBusy,
+                ) { c.debugStepOut() }
                 DockAction(
                     Icons.Filled.Stop,
                     "停止调试",
@@ -1460,6 +1470,101 @@ private fun DebugContent(c: IdeController) {
             )
         }
         when {
+            c.debugActive -> {
+                Column(Modifier.fillMaxWidth().weight(1f).padding(horizontal = 8.dp, vertical = 4.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            when {
+                                c.debugPaused -> "${c.debugReason} · ${c.debugFunc.ifBlank { "??" }} · 0x%08X".format(c.debugPc)
+                                c.debugBusy -> c.debugPrep.ifBlank { c.debugReason.ifBlank { "处理中…" } }
+                                else -> c.debugReason.ifBlank { "运行中…" }
+                            },
+                            fontSize = 11.sp,
+                            lineHeight = 13.sp,
+                            color = if (c.debugPaused) Color(0xFFE0B25C) else Color(0xFF82AAFF),
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        val rel = c.debugFileRel
+                        if (c.debugPaused && rel != null && c.debugLine > 0) {
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "${rel.substringAfterLast('/')}:${c.debugLine}",
+                                fontSize = 11.sp,
+                                lineHeight = 13.sp,
+                                color = Color(0xFF7FD88F),
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                modifier = Modifier.clickable {
+                                    val root = c.project?.dir
+                                    if (root != null) c.openFileAt(File(root, rel).absolutePath, c.debugLine)
+                                },
+                            )
+                        }
+                    }
+                    if (c.debugPaused) {
+                        Spacer(Modifier.height(2.dp))
+                        Text("局部变量（${c.debugVars.size}）", fontSize = 10.sp, lineHeight = 12.sp, color = Muted)
+                        if (c.debugVars.isEmpty()) {
+                            Text(
+                                "无局部变量（可能被优化掉，或该函数没有调试信息）",
+                                fontSize = 10.5.sp,
+                                lineHeight = 13.sp,
+                                color = Color(0xFF6B7686),
+                                modifier = Modifier.weight(1f),
+                            )
+                        } else {
+                            LazyColumn(Modifier.fillMaxWidth().weight(1f)) {
+                                items(c.debugVars.size) { i ->
+                                    val pair = c.debugVars[i]
+                                    Row(Modifier.fillMaxWidth()) {
+                                        Text(
+                                            pair.first,
+                                            fontSize = 11.sp,
+                                            lineHeight = 13.sp,
+                                            color = Color(0xFF9AA4B2),
+                                            fontFamily = FontFamily.Monospace,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.width(110.dp),
+                                        )
+                                        Text(
+                                            "= ${pair.second}",
+                                            fontSize = 11.sp,
+                                            lineHeight = 13.sp,
+                                            color = Color(0xFFC2C9D6),
+                                            fontFamily = FontFamily.Monospace,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            if (c.debugBusy) "请稍候…" else "目标在运行，命中断点或点 ■ 会停下来",
+                            fontSize = 10.sp,
+                            lineHeight = 12.sp,
+                            color = Color(0xFF6B7686),
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    if (c.debugNotice.isNotBlank()) {
+                        if (c.debugPaused) Spacer(Modifier.height(2.dp))
+                        Text(
+                            c.debugNotice,
+                            fontSize = 10.sp,
+                            lineHeight = 12.sp,
+                            color = Color(0xFFE0B25C),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
             c.panicFrames.isNotEmpty() -> {
                 Column(
                     Modifier
@@ -1582,12 +1687,16 @@ private fun DebugContent(c: IdeController) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                "崩溃回溯自动符号化（addr2line + build/*.elf）；源码级断点需 OpenOCD，暂缓。",
+                if (c.debugActive) {
+                    "串口 gdbstub 调试 · ESP32/S3 有 2 个硬件断点槽 · 点行号槽设/取消断点"
+                } else {
+                    "串口 gdbstub 断点调试（需先连串口并构建）· 崩溃回溯自动符号化"
+                },
                 fontSize = 10.sp,
                 color = Muted,
                 modifier = Modifier.weight(1f),
             )
-            if (c.panicFrames.isNotEmpty() || c.boardInfo.isNotEmpty()) {
+            if (!c.debugActive && (c.panicFrames.isNotEmpty() || c.boardInfo.isNotEmpty())) {
                 Box(Modifier.clickable { c.clearPanic() }.padding(horizontal = 6.dp)) {
                     Text("清空", fontSize = 10.sp, color = Color(0xFF9AA4B2))
                 }

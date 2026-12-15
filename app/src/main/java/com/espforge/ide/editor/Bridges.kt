@@ -19,6 +19,7 @@ class EditorBridge(private val host: Host) {
         fun setPreviewVisible(visible: Boolean)
         fun openPathAt(path: String, line: Int, col: Int)
         fun status(message: String)
+        fun onBreakpoints(path: String, linesJson: String)
     }
 
     @JavascriptInterface
@@ -59,6 +60,9 @@ class EditorBridge(private val host: Host) {
 
     @JavascriptInterface
     fun status(message: String) = host.status(message)
+
+    @JavascriptInterface
+    fun breakpoints(path: String, linesJson: String) = host.onBreakpoints(path, linesJson)
 }
 
 class TerminalBridge(

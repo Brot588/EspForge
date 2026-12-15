@@ -158,11 +158,29 @@
     }));
   }
 
+  function notifyBreakpoints() {
+    try {
+      if (window.Android && typeof window.Android.breakpoints === 'function') {
+        window.Android.breakpoints(currentPath, JSON.stringify(bpMap[currentPath] || []));
+      }
+    } catch (e) {
+    }
+  }
+
   function toggleBreakpoint(line) {
     var arr = bpMap[currentPath] || [];
     var i = arr.indexOf(line);
     if (i >= 0) arr.splice(i, 1); else arr.push(line);
+    arr.sort(function (a, b) { return a - b; });
     bpMap[currentPath] = arr;
+    renderBreakpoints();
+    notifyBreakpoints();
+  }
+
+  // Kotlin 是断点的真源：切文件时会把该文件的断点列表推下来
+  function setBreakpoints(lines) {
+    if (!currentPath) return;
+    bpMap[currentPath] = (lines || []).slice().sort(function (a, b) { return a - b; });
     renderBreakpoints();
   }
 
@@ -468,12 +486,19 @@
       toggleBreakpoint(line);
     },
 
-    setDebugLine: function (line) {
+    setBreakpoints: function (lines) {
+      setBreakpoints(lines);
+    },
+
+    setDebugLine: function (line, reveal) {
       if (!dbgCollection) return;
       dbgCollection.set(line ? [{
         range: new monaco.Range(line, 1, line, 1),
         options: { isWholeLine: true, className: 'debug-line' }
       }] : []);
+      if (line && reveal) {
+        try { editor.revealLineInCenterIfOutsideViewport(line); } catch (e) { }
+      }
     },
 
     clearDebugLine: function () {

@@ -120,7 +120,7 @@ app/src/main/java/com/espstudio/ide/
 - [x] `idf.py build` 驱动 + 实时日志
 - [x] USB 串口 + esptool 烧录协议 + 串口监视
 - [ ] **真机验证**：构建产物、烧录、串口日志
-- [ ] gdbstub 断点调试面板（复用 GdbClient / DwarfInfo）
+- [x] gdbstub 断点调试（`GdbClient` 串口化 + `EspDebugger` + `ElfDebugInfo` 行表/DWARF 变量）
 - [ ] panic 地址符号化（`xtensa-esp-elf-addr2line`）
 
 ## 8. 已知风险

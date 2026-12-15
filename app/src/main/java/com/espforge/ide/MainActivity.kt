@@ -90,7 +90,8 @@ class MainActivity : ComponentActivity() {
             intent?.getBooleanExtra("jtag", false) == true ||
             intent?.getBooleanExtra("bb", false) == true ||
             intent?.getBooleanExtra("openocd", false) == true ||
-            intent?.getBooleanExtra("panic", false) == true
+            intent?.getBooleanExtra("panic", false) == true ||
+            intent?.getBooleanExtra("dbgself", false) == true
         ) {
             val wantFlash = intent?.getBooleanExtra("flash", false) == true
             val wantProbe = intent?.getBooleanExtra("probe", false) == true
@@ -99,7 +100,15 @@ class MainActivity : ComponentActivity() {
             val wantBb = intent?.getBooleanExtra("bb", false) == true
             val wantOcd = intent?.getBooleanExtra("openocd", false) == true
             val wantPanic = intent?.getBooleanExtra("panic", false) == true
+            val wantDbgSelf = intent?.getBooleanExtra("dbgself", false) == true
             android.os.Handler(mainLooper).postDelayed({
+                if (wantDbgSelf) {
+                    try {
+                        controller.debugSelfTest()
+                    } catch (_: Throwable) {
+                    }
+                    return@postDelayed
+                }
                 if (wantPanic) {
                     try {
                         controller.testPanicDecode()
@@ -166,7 +175,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         try {
-            controller.session.close()
+            controller.shutdown()
         } catch (_: Throwable) {
         }
         super.onDestroy()
