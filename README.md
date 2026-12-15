@@ -44,9 +44,6 @@
 2. 首次打开按提示导入 **ESP-IDF 资源包 zip**（约 351 MB，解压约 1.2 GB；体积太大，不放进 APK）
 3. 插上板子 → 连接串口 → 构建 → 烧录
 
-> 平板只有一个 USB-C？把 adb 切到无线，USB 口留给板子：
-> `adb tcpip 5555 && adb connect <平板IP>:5555`
-
 ## 从源码构建
 
 需要 JDK 17、Android SDK（compileSdk 35）、NDK r27（只为编两个原生库）。
