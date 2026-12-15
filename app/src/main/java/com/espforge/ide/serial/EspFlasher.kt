@@ -624,15 +624,18 @@ class EspFlasher(
         }
 
         log("复位芯片…")
+        // ROM 留在 loader（参数 1），再用 RTS 做一次干净硬复位：只复位一次。
+        // 既不能在启动半路二次复位，也不能只靠 FLASH_END 软复位（S3 原生 USB 下会卡在 ROM 横幅）。
         try {
-            flashEnd(reboot = true)
+            flashEnd(reboot = false)
         } catch (_: Throwable) {
         }
-        Thread.sleep(120)
+        Thread.sleep(100)
         try {
             serial.hardReset()
         } catch (_: Throwable) {
         }
+        Thread.sleep(60)
         log("烧录完成")
     }
 }

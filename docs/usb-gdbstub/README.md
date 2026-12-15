@@ -5,7 +5,14 @@ ESP-IDF 5.2.5 的 `components/esp_gdbstub` 在 `CONFIG_ESP_CONSOLE_USB_SERIAL_JT
 固定把 gdbstub 挂到 `ETS_UART0_INTR_SOURCE`。所以左边 Type-C（ESP32-S3 原生 USB）口
 运行时按 Ctrl+C 进不了调试。本目录的补丁把这条链路补全，**改的是固件源码，不是 App**。
 
-## 改了哪两处
+## 改了哪三处
+
+`freertos/app_startup.c`：
+
+- 把 `esp_gdbstub_init()` 从 `esp_startup_start_app()` 挪到 `main_task`（调度器启动之后）。
+  原来在启动阶段装 USB 中断，会让 CPU1 在启动自旋窗口偶发
+  `Core 1 panic'ed (Cache disabled but cached memory region accessed)`；
+- `esp_startup_start_app_other_cores()` 加 `IRAM_ATTR`，它的等待循环从此不会因 cache 关闭而取指异常。
 
 `gdbstub_transport.c`（`#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG` 分支）：
 
@@ -21,8 +28,10 @@ ESP-IDF 5.2.5 的 `components/esp_gdbstub` 在 `CONFIG_ESP_CONSOLE_USB_SERIAL_JT
 
 ## 怎么用
 
-1. 把两个 `.c` 文件覆盖到资源包的
-   `esp-idf/components/esp_gdbstub/src/`（PC 上则是 `$IDF_PATH/components/esp_gdbstub/src/`）。
+1. 把三个 `.c` 文件覆盖到资源包对应位置：
+   - `app_startup.c` → `esp-idf/components/freertos/app_startup.c`
+   - `gdbstub.c`、`gdbstub_transport.c` → `esp-idf/components/esp_gdbstub/src/`
+   （PC 上则是 `$IDF_PATH/components/...`）。
 2. 工程 `sdkconfig.defaults` 里确认：
    ```
    CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y

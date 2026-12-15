@@ -101,7 +101,26 @@ class EspDebugger(
             } catch (_: RspCancelledException) {
                 return false
             } catch (_: RspTimeoutException) {
-                // 再试一次
+                // 目标可能已经停在 gdbstub 里（上次调试被强杀、板子 panic 进了 gdbstub），
+                // 这时 Ctrl+C 不会被当成 UART 中断。先用 `?` 探测，能回停止包就直接接管。
+                try {
+                    if (client.probeAttached(800)) {
+                        attached = true
+                        return true
+                    }
+                } catch (_: RspCancelledException) {
+                    return false
+                } catch (_: Throwable) {
+                }
+                // 否则目标还在运行：发 k 保险，再重新 Ctrl+C 进入。
+                try {
+                    client.detach()
+                } catch (_: Throwable) {
+                }
+                try {
+                    Thread.sleep(180)
+                } catch (_: InterruptedException) {
+                }
             }
         }
         return false

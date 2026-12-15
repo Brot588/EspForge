@@ -95,11 +95,60 @@ class ElfDebugInfo(
         return result
     }
 
+    // ------------------------------------------------------------ 调试信息磁盘缓存
+
+    @Volatile
+    private var cacheKeyDir: File? = null
+
+    /** 按 ELF 大小+mtime 分目录缓存 readelf 输出，重新构建后自动失效 */
+    private fun cacheDir(): File {
+        cacheKeyDir?.let { return it }
+        val key = elf.name + "-" + elf.length() + "-" + elf.lastModified()
+        val d = File(File(projectDir, "build/.espforge-dbg"), key)
+        try {
+            d.mkdirs()
+        } catch (_: Throwable) {
+        }
+        cacheKeyDir = d
+        return d
+    }
+
+    private fun readCache(name: String): String? {
+        return try {
+            val f = File(cacheDir(), name)
+            if (f.isFile && f.length() > 0) f.readText() else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun writeCache(name: String, text: String) {
+        try {
+            val dir = cacheDir()
+            val tmp = File(dir, "$name.tmp")
+            tmp.writeText(text)
+            val f = File(dir, name)
+            if (!tmp.renameTo(f)) {
+                f.writeText(text)
+                tmp.delete()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun dumpCached(kind: String, timeoutMs: Long = 30000): String {
+        readCache("$kind.txt")?.let { return it }
+        val text = runTool("readelf", "--debug-dump=$kind", elf.absolutePath, timeoutMs = timeoutMs)
+        writeCache("$kind.txt", text)
+        return text
+    }
+
     // ------------------------------------------------------------ 行表
 
+    @Synchronized
     private fun ensureLineTable(): LineTable {
         lineTable?.let { return it }
-        val text = runTool("readelf", "--debug-dump=decodedline", elf.absolutePath)
+        val text = dumpCached("decodedline")
         val raw = LineTable.parse(text)
         val fileMap = HashMap<String, String>()
         for (r in raw.rows) {
@@ -128,55 +177,128 @@ class ElfDebugInfo(
 
     // ------------------------------------------------------------ DWARF
 
+    @Synchronized
     fun ensureDwarf() {
         if (dwarfInfo != null) return
-        val info = DwarfInfoParser.parse(runTool("readelf", "--debug-dump=info", elf.absolutePath, timeoutMs = 60000))
+        // 整包 ELF 的 info 有几十 MB（IDF 几百个编译单元），但调试时只会在工程自己的
+        // 源码函数里停住，所以先按 CU 过滤，只留工程源文件对应的编译单元再解析。
+        val text = readCache("info-cu.txt") ?: run {
+            val raw = runTool("readelf", "--debug-dump=info", elf.absolutePath, timeoutMs = 90000)
+            val filtered = filterProjectCus(raw)
+            writeCache("info-cu.txt", filtered)
+            filtered
+        }
+        val info = DwarfInfoParser.parse(text)
         dwarfInfo = info
     }
 
+    /** 只保留 DW_AT_name 能解析到工程文件里的编译单元 */
+    private fun filterProjectCus(text: String): String {
+        val marker = "Compilation Unit @"
+        var cuStart = text.indexOf(marker)
+        if (cuStart < 0) return text
+        val sb = StringBuilder()
+        val headEnd = text.lastIndexOf('\n', cuStart).let { if (it < 0) 0 else it + 1 }
+        sb.append(text, 0, headEnd)
+        var kept = 0
+        val n = text.length
+        while (cuStart >= 0) {
+            val next = text.indexOf(marker, cuStart + marker.length)
+            val cuEnd = if (next < 0) n else text.lastIndexOf('\n', next).let { if (it < 0) next else it + 1 }
+            val block = text.substring(cuStart, cuEnd)
+            if (cuIsProject(block)) {
+                sb.append(block)
+                kept++
+            }
+            cuStart = next
+        }
+        // 一个都没匹配上（路径格式意外变化）时退回全量解析，宁可慢也别没调试信息
+        return if (kept > 0) sb.toString() else text
+    }
+
+    private fun cuIsProject(block: String): Boolean {
+        val tagIdx = block.indexOf("DW_TAG_compile_unit")
+        if (tagIdx < 0) return false
+        val nameIdx = block.indexOf("DW_AT_name", tagIdx)
+        if (nameIdx < 0) return false
+        val lineEnd = block.indexOf('\n', nameIdx).let { if (it < 0) block.length else it }
+        val colon = block.indexOf(':', nameIdx + "DW_AT_name".length)
+        if (colon < 0 || colon > lineEnd) return false
+        var v = block.substring(colon + 1, lineEnd).trim()
+        // 去掉 (indirect string, offset: 0x..): / (indexed string: 0x..): 前缀
+        val rp = v.lastIndexOf("): ")
+        if (v.startsWith("(") && rp >= 0) v = v.substring(rp + 3).trim()
+        if (v.isEmpty()) return false
+        // resolveSource 对绝对路径总是成功（pack 里的 IDF 源码也在磁盘上），
+        // 这里必须再要求解析结果落在当前工程目录内，否则会把几百个 IDF 组件 CU 全留下
+        val res = resolveSource(v) ?: return false
+        val rel = res.first.replace('\\', '/')
+        if (rel.startsWith("..") || rel.startsWith("/") || rel.contains("/../")) return false
+        return res.second.absolutePath.startsWith(projectDir.absolutePath)
+    }
+
+    @Synchronized
     fun ensureFrames() {
         if (frameTable != null) return
-        val t = FrameTable.parse(runTool("readelf", "--debug-dump=frames", elf.absolutePath))
+        val t = FrameTable.parse(dumpCached("frames"))
         frameTable = t
     }
 
+    @Synchronized
     fun ensureLocLists() {
         if (locLists != null) return
-        val t = LocationLists.parse(runTool("readelf", "--debug-dump=loc", elf.absolutePath))
+        val t = LocationLists.parse(dumpCached("loc"))
         locLists = t
     }
 
-    /** 调试会话开始前预加载所有调试信息 */
+    /** 调试会话开始前预加载所有调试信息（四份数据并行读/解析，缓存命中时几乎瞬时） */
     override fun prepare(onProgress: (String) -> Unit) {
-        onProgress("读取行号表…")
-        ensureLineTable()
-        onProgress("读取 DWARF 类型/函数…")
-        ensureDwarf()
-        onProgress("读取变量位置表…")
-        ensureLocLists()
-        onProgress("读取栈帧规则…")
-        ensureFrames()
+        onProgress("读取调试信息…")
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(3)
+        val fLine = pool.submit { ensureLineTable() }
+        val fDwarf = pool.submit { ensureDwarf() }
+        val fLoc = pool.submit { ensureLocLists() }
+        val fFrames = pool.submit { ensureFrames() }
+        try {
+            fLine.get()
+            fDwarf.get()
+            fLoc.get()
+            fFrames.get()
+        } catch (t: Throwable) {
+            val cause = (t as? java.util.concurrent.ExecutionException)?.cause ?: t
+            throw IllegalStateException(cause.message ?: "读取调试信息失败", cause)
+        } finally {
+            pool.shutdownNow()
+        }
     }
 
     // ------------------------------------------------------------ 地址 → 源码位置
 
     override fun symbolize(addr: Long): SourcePos? {
+        var func: String? = null
+        try {
+            ensureDwarf()
+            func = dwarfInfo?.funcAt(addr)?.name
+        } catch (_: Throwable) {
+        }
+        // 行号表已经在内存里，直接查（不再为每次暂停起一次 addr2line 进程）
+        try {
+            val row = ensureLineTable().lineAt(addr)
+            if (row != null && row.line > 0) {
+                val resolved = resolveSource(row.file)
+                if (resolved != null) {
+                    return SourcePos(func, row.file, row.line, resolved.first, resolved.second)
+                }
+            }
+        } catch (_: Throwable) {
+        }
         val out = runTool(
             "addr2line", "-f", "-C", "-e", elf.absolutePath, "0x%08x".format(addr),
             timeoutMs = 15000,
         )
         val loc = AddrLocation.parse(out) ?: return null
-        var func = loc.func
-        if (func == null) {
-            try {
-                ensureDwarf()
-                func = dwarfInfo?.funcAt(addr)?.name
-            } catch (_: Throwable) {
-            }
-        }
-        if (!loc.hasSource) {
-            return null
-        }
+        if (func == null) func = loc.func
+        if (!loc.hasSource) return null
         val resolved = resolveSource(loc.file!!)
             ?: return SourcePos(func, loc.file!!, loc.line, loc.file!!.replace('\\', '/'), File(loc.file!!))
         return SourcePos(func, loc.file!!, loc.line, resolved.first, resolved.second)

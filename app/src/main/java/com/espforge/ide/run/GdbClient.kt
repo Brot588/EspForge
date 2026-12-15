@@ -180,6 +180,20 @@ class GdbClient(
     }
 
     /**
+     * 探测目标是否已经停在 gdbstub 命令循环里（上次调试被强杀、或 panic 直接进了 gdbstub）。
+     * 正在等命令的 gdbstub 会对 `?` 立刻回一个停止包；目标在正常运行时不会有响应。
+     */
+    fun probeAttached(timeoutMs: Int = 800): Boolean {
+        sendNoReply("?")
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            val p = nextPacket(deadline) ?: return false
+            if (p.startsWith("T") || p.startsWith("S")) return true
+            if (p.startsWith("O") && p.length > 1) emitConsole(p.substring(1))
+        }
+    }
+
+    /**
      * 目标恢复运行后，等它再次停下（断点/单步/Ctrl+C）。
      * 这段时间里可能收到目标日志（$O..）和裸 "OK"，都忽略/回调。
      */

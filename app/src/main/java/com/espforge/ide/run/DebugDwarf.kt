@@ -58,6 +58,8 @@ class LineTable(val rows: List<LineRow>) {
             return bx == by && (x.count { it == '/' } == 0 || y.count { it == '/' } == 0)
         }
 
+        private val wsRe = Regex("\\s+")
+
         fun parse(text: CharSequence): LineTable = parse(text.lineSequence())
 
         fun parse(lines: Sequence<String>): LineTable {
@@ -68,7 +70,7 @@ class LineTable(val rows: List<LineRow>) {
                     line.contains("CU:") && line.endsWith(":")
                 ) continue
                 if (!line.contains("0x")) continue
-                val toks = line.split(Regex("\\s+")).toMutableList()
+                val toks = line.split(wsRe).toMutableList()
                 if (toks.size < 3) continue
                 var stmt = false
                 if (toks.last() == "x") {
