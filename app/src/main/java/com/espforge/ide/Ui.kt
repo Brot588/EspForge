@@ -60,6 +60,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.FlashOn
+import androidx.compose.material.icons.filled.Hardware
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Download
@@ -90,6 +91,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -117,6 +119,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.window.Popup
@@ -434,8 +437,31 @@ fun IdeScreen(c: IdeController) {
                         }
                     } else {
                         IconButton(onClick = { c.build() }) {
-                            Icon(Icons.Filled.PlayArrow, contentDescription = "构建", tint = idle)
+                            Icon(Icons.Filled.Hardware, contentDescription = "构建", tint = idle)
                         }
+                    }
+                    IconButton(onClick = { c.flash() }, enabled = !c.flashing) {
+                        Icon(
+                            Icons.Filled.FlashOn,
+                            contentDescription = "烧录",
+                            tint = if (c.flashing) Color(0xFFFFC857) else idle,
+                        )
+                    }
+                    // 主工具栏只放「启动类」入口，并且始终在位：未调试=灰色，
+                    // 调试中才点亮绿色（点击回到调试面板）；继续/单步/停止在调试面板自己的顶部栏
+                    IconButton(onClick = {
+                        if (c.debugActive) {
+                            c.bottomTab = DEBUG_TAB
+                            c.showTerminal = true
+                        } else {
+                            c.startDebug()
+                        }
+                    }) {
+                        Icon(
+                            Icons.Filled.BugReport,
+                            contentDescription = if (c.debugActive) "调试中" else "开始调试",
+                            tint = if (c.debugActive) Green else idle,
+                        )
                     }
                     Box {
                         IconButton(onClick = { menuOpen = true }) {
@@ -932,11 +958,6 @@ private fun BottomDock(c: IdeController, panelHeight: Int) {
             ) { c.bottomTab = FLASH_TAB }
             Spacer(Modifier.width(4.dp))
             DockTab(
-                if (c.serialOpen) "串口 ●" else "串口",
-                c.bottomTab == SERIAL_TAB,
-            ) { c.bottomTab = SERIAL_TAB }
-            Spacer(Modifier.width(4.dp))
-            DockTab(
                 if (c.debugActive && c.debugPaused) "调试 ●" else "调试",
                 c.bottomTab == DEBUG_TAB,
             ) { c.bottomTab = DEBUG_TAB }
@@ -951,70 +972,36 @@ private fun BottomDock(c: IdeController, panelHeight: Int) {
             // 每个 Tab 的右侧动作统一：28dp 图标、16dp、只有图标没有文字，
             // 默认一律灰色剪影；只有「正在发生/已激活」的状态才上色（构建中=红、烧录中=琥珀、串口已连=红）。
             // 顺序：主操作在左、危险操作(关闭/断开/停止)在右。
+            // 面板顶部栏只放「当前面板自己的」操作，不再重复主工具栏已有的构建/烧录/启动调试
             if (c.bottomTab == TERMINAL_TAB) {
                 DockAction(Icons.Filled.DeleteSweep, "清屏") { c.clearTerminal() }
                 DockAction(Icons.Filled.RestartAlt, "重启会话") { c.restartTerminal() }
                 DockAction(Icons.Filled.Close, "关闭面板") { c.showTerminal = false }
             } else if (c.bottomTab == BUILD_TAB) {
-                DockAction(Icons.Filled.PlayArrow, "构建") { c.build() }
                 DockAction(Icons.Filled.Refresh, "清理") { c.cleanBuild() }
                 DockAction(Icons.Filled.Build, "自检") { c.runSelfCheck() }
-                DockAction(
-                    Icons.Filled.Stop,
-                    "停止",
-                    tint = if (c.building) Color(0xFFFF8A80) else Muted,
-                    enabled = c.building,
-                ) { c.stopBuild() }
             } else if (c.bottomTab == FLASH_TAB) {
-                DockAction(
-                    Icons.Filled.FlashOn,
-                    "烧录",
-                    tint = if (c.flashing) Color(0xFFFFC857) else Muted,
-                    enabled = !c.flashing,
-                ) { c.flash() }
                 DockAction(Icons.Filled.Delete, "清空烧录日志") { c.clearFlashLog() }
-            } else if (c.bottomTab == SERIAL_TAB) {
-                if (c.serialOpen) {
-                    DockAction(Icons.Filled.Close, "断开串口", Color(0xFFFF8A80)) { c.disconnectSerial() }
-                } else {
-                    DockAction(Icons.Filled.Usb, "连接串口") { c.connectSerial() }
-                }
-                DockAction(Icons.Filled.Refresh, "复位芯片", enabled = c.serialOpen) { c.serialReset() }
-                DockAction(Icons.Filled.Download, "进入下载模式", enabled = c.serialOpen) { c.serialToBootloader() }
-                DockAction(Icons.Filled.Delete, "清屏", enabled = c.serialOpen) { c.serialJs("CP.term.clear()") }
             } else if (c.bottomTab == DEBUG_TAB) {
-                DockAction(
-                    Icons.Filled.BugReport,
-                    if (c.debugActive) "调试中" else "开始调试",
-                    tint = if (c.debugActive) Color(0xFFE0B25C) else Muted,
-                    enabled = c.serialOpen && !c.debugActive,
-                ) { c.startDebug() }
-                DockAction(
-                    Icons.Filled.PlayArrow,
-                    "继续",
-                    enabled = c.debugActive && c.debugPaused && !c.debugBusy,
-                ) { c.debugContinue() }
-                DockAction(
-                    Icons.Filled.SkipNext,
-                    "单步跳过",
-                    enabled = c.debugActive && c.debugPaused && !c.debugBusy,
-                ) { c.debugStepOver() }
-                DockAction(
-                    Icons.Filled.ArrowDownward,
-                    "单步进入",
-                    enabled = c.debugActive && c.debugPaused && !c.debugBusy,
-                ) { c.debugStepInto() }
-                DockAction(
-                    Icons.Filled.ArrowUpward,
-                    "跳出函数",
-                    enabled = c.debugActive && c.debugPaused && !c.debugBusy,
-                ) { c.debugStepOut() }
-                DockAction(
-                    Icons.Filled.Stop,
-                    "停止调试",
-                    tint = if (c.debugActive) Color(0xFFFF8A80) else Muted,
-                    enabled = c.debugActive,
-                ) { c.debugStop() }
+                // 调试操作（继续/单步/停止）固定在调试界面自己的顶部栏，避免和主工具栏混在一起
+                if (c.debugActive) {
+                    val canStep = c.debugPaused && !c.debugBusy
+                    val stepTint = if (canStep) Color(0xFFE6EAF2) else Color(0xFF3B4250)
+                    DockAction(
+                        Icons.Filled.PlayArrow,
+                        "继续",
+                        tint = if (canStep) Green else Color(0xFF3B4250),
+                        enabled = canStep,
+                    ) { c.debugContinue() }
+                    DockAction(Icons.Filled.SkipNext, "单步跳过", tint = stepTint, enabled = canStep) { c.debugStepOver() }
+                    DockAction(Icons.Filled.ArrowDownward, "单步进入", tint = stepTint, enabled = canStep) { c.debugStepInto() }
+                    DockAction(Icons.Filled.ArrowUpward, "跳出函数", tint = stepTint, enabled = canStep) { c.debugStepOut() }
+                    DockAction(
+                        Icons.Filled.Stop,
+                        "停止调试",
+                        tint = Color(0xFFFF8A80),
+                    ) { c.debugStop() }
+                }
             }
         }
         HorizontalDivider(color = Stroke)
@@ -1041,9 +1028,6 @@ private fun BottomDock(c: IdeController, panelHeight: Int) {
             }
             if (c.bottomTab == FLASH_TAB) {
                 FlashContent(c)
-            }
-            if (c.bottomTab == SERIAL_TAB) {
-                SerialContent(c)
             }
             if (c.bottomTab == DEBUG_TAB) {
                 DebugContent(c)
@@ -1174,6 +1158,22 @@ private fun SerialContent(c: IdeController) {
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 )
             }
+            Spacer(Modifier.width(4.dp))
+            DockAction(
+                Icons.Filled.Refresh,
+                "复位芯片",
+                enabled = c.serialOpen,
+            ) { c.serialReset() }
+            if (c.serialOpen) {
+                DockAction(Icons.Filled.Close, "断开串口", tint = Color(0xFFFF8A80)) { c.disconnectSerial() }
+            } else {
+                DockAction(Icons.Filled.Usb, "连接串口", tint = Green) { c.connectSerial() }
+            }
+            DockAction(
+                Icons.Filled.DeleteSweep,
+                "清屏",
+                enabled = c.serialOpen,
+            ) { c.serialJs("CP.term.clear()") }
         }
         AndroidView(
             modifier = Modifier.fillMaxSize(),
@@ -1251,7 +1251,7 @@ private fun BuildContent(c: IdeController) {
             }
         }
         Text(
-            text = c.buildLog.ifBlank { "点上面的 ▶ 开始构建，idf.py 的输出会显示在这里" },
+            text = c.buildLog.ifBlank { "点顶栏的锤子按钮开始构建，idf.py 的输出会显示在这里" },
             fontSize = 10.5.sp,
             fontFamily = FontFamily.Monospace,
             color = Color(0xFFD7DCE5),
@@ -1451,50 +1451,61 @@ private fun SmallAction(label: String, onClick: () -> Unit) {
 /** 带文字的窄按钮（面板头部用，能放两三个汉字） */
 @Composable
 private fun DebugContent(c: IdeController) {
-    Column(Modifier.fillMaxSize().background(Color(0xFF141821))) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .height(26.dp)
-                .background(Panel)
-                .padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                if (c.serialOpen) c.serialLabel else "未连接 USB 串口",
-                fontSize = 10.5.sp,
-                color = Muted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
+    // 调试信息与串口控制台左右分屏：平板横屏够宽，上下分屏会两头都不够高
+    Row(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxHeight().weight(0.42f)) {
+            DebugInfoContent(c)
         }
+        VerticalDivider(color = Stroke)
+        Box(Modifier.fillMaxHeight().weight(0.58f)) {
+            SerialContent(c)
+        }
+    }
+}
+
+@Composable
+private fun DebugInfoContent(c: IdeController) {
+    Column(Modifier.fillMaxSize().background(Color(0xFF141821))) {
         when {
             c.debugActive -> {
-                Column(Modifier.fillMaxWidth().weight(1f).padding(horizontal = 8.dp, vertical = 4.dp)) {
+                Column(Modifier.fillMaxWidth().weight(1f).padding(horizontal = 10.dp, vertical = 6.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            when {
-                                c.debugPaused -> "${c.debugReason} · ${c.debugFunc.ifBlank { "??" }} · 0x%08X".format(c.debugPc)
-                                c.debugBusy -> c.debugPrep.ifBlank { c.debugReason.ifBlank { "处理中…" } }
-                                else -> c.debugReason.ifBlank { "运行中…" }
-                            },
-                            fontSize = 11.sp,
-                            lineHeight = 13.sp,
-                            color = if (c.debugPaused) Color(0xFFE0B25C) else Color(0xFF82AAFF),
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
+                        val badgeColor = when {
+                            c.debugPaused -> Color(0xFFE0B25C)
+                            c.debugBusy -> Accent
+                            else -> Green
+                        }
+                        Row(
+                            Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(PanelAlt)
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(6.dp)
+                                    .background(badgeColor, RoundedCornerShape(50))
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                when {
+                                    c.debugPaused -> "已暂停"
+                                    c.debugBusy -> c.debugPrep.ifBlank { "准备中…" }
+                                    else -> "运行中"
+                                },
+                                fontSize = 10.sp,
+                                color = badgeColor,
+                                maxLines = 1,
+                            )
+                        }
+                        Spacer(Modifier.weight(1f))
                         val rel = c.debugFileRel
                         if (c.debugPaused && rel != null && c.debugLine > 0) {
-                            Spacer(Modifier.width(8.dp))
                             Text(
                                 "${rel.substringAfterLast('/')}:${c.debugLine}",
-                                fontSize = 11.sp,
-                                lineHeight = 13.sp,
-                                color = Color(0xFF7FD88F),
+                                fontSize = 10.5.sp,
+                                color = Green,
                                 fontFamily = FontFamily.Monospace,
                                 maxLines = 1,
                                 modifier = Modifier.clickable {
@@ -1505,8 +1516,22 @@ private fun DebugContent(c: IdeController) {
                         }
                     }
                     if (c.debugPaused) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "${c.debugFunc.ifBlank { "??" }} · 0x%08X".format(c.debugPc),
+                            fontSize = 10.5.sp,
+                            color = Color(0xFF9AA4B2),
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "局部变量（${c.debugVars.size}）",
+                            fontSize = 10.sp,
+                            color = Muted,
+                        )
                         Spacer(Modifier.height(2.dp))
-                        Text("局部变量（${c.debugVars.size}）", fontSize = 10.sp, lineHeight = 12.sp, color = Muted)
                         if (c.debugVars.isEmpty()) {
                             Text(
                                 "无局部变量（可能被优化掉，或该函数没有调试信息）",
@@ -1523,7 +1548,7 @@ private fun DebugContent(c: IdeController) {
                                         Text(
                                             pair.first,
                                             fontSize = 11.sp,
-                                            lineHeight = 13.sp,
+                                            lineHeight = 14.sp,
                                             color = Color(0xFF9AA4B2),
                                             fontFamily = FontFamily.Monospace,
                                             maxLines = 1,
@@ -1533,7 +1558,7 @@ private fun DebugContent(c: IdeController) {
                                         Text(
                                             "= ${pair.second}",
                                             fontSize = 11.sp,
-                                            lineHeight = 13.sp,
+                                            lineHeight = 14.sp,
                                             color = Color(0xFFC2C9D6),
                                             fontFamily = FontFamily.Monospace,
                                             modifier = Modifier.weight(1f),
@@ -1543,23 +1568,27 @@ private fun DebugContent(c: IdeController) {
                             }
                         }
                     } else {
-                        Spacer(Modifier.height(4.dp))
+                        Spacer(Modifier.height(6.dp))
                         Text(
-                            if (c.debugBusy) "请稍候…" else "目标在运行，命中断点或点 ■ 会停下来",
-                            fontSize = 10.sp,
-                            lineHeight = 12.sp,
+                            if (c.debugBusy) {
+                                "请稍候…"
+                            } else {
+                                c.debugReason.ifBlank { "目标在运行，命中断点或点停止会停下来" }
+                            },
+                            fontSize = 10.5.sp,
+                            lineHeight = 13.sp,
                             color = Color(0xFF6B7686),
                             modifier = Modifier.weight(1f),
                         )
                     }
                     if (c.debugNotice.isNotBlank()) {
-                        if (c.debugPaused) Spacer(Modifier.height(2.dp))
+                        if (c.debugPaused) Spacer(Modifier.height(4.dp))
                         Text(
                             c.debugNotice,
                             fontSize = 10.sp,
                             lineHeight = 12.sp,
                             color = Color(0xFFE0B25C),
-                            maxLines = 2,
+                            maxLines = 4,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
@@ -1653,19 +1682,25 @@ private fun DebugContent(c: IdeController) {
             }
             else -> {
                 Box(
-                    Modifier.fillMaxWidth().weight(1f),
+                    Modifier.fillMaxWidth().weight(1f).padding(horizontal = 14.dp, vertical = 8.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Column(
+                        Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
                         if (c.debugNotice.isNotBlank()) {
                             Text(
                                 "调试已中断：" + c.debugNotice,
-                                fontSize = 11.sp,
+                                fontSize = 10.5.sp,
+                                lineHeight = 15.sp,
                                 color = Color(0xFFE0B25C),
-                                maxLines = 4,
+                                textAlign = TextAlign.Start,
+                                maxLines = 6,
                                 overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.fillMaxWidth(),
                             )
-                            Spacer(Modifier.height(8.dp))
+                            Spacer(Modifier.height(10.dp))
                         }
                         Text(
                             "板子崩溃时会自动解析到这里",
@@ -1678,36 +1713,16 @@ private fun DebugContent(c: IdeController) {
                             fontSize = 10.sp,
                             color = Color(0xFF4A5261),
                         )
-                        Spacer(Modifier.height(8.dp))
-                        Row {
-                            Box(Modifier.clickable { c.testPanicDecode() }.padding(horizontal = 6.dp, vertical = 3.dp)) {
-                                Text("自检解析", fontSize = 11.sp, color = Color(0xFF82AAFF))
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Box(Modifier.clickable { c.probe() }.padding(horizontal = 6.dp, vertical = 3.dp)) {
-                                Text("读取板子信息", fontSize = 11.sp, color = Color(0xFF82AAFF))
-                            }
-                        }
                     }
                 }
             }
         }
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                if (c.debugActive) {
-                    "串口 gdbstub 调试 · ESP32/S3 有 2 个硬件断点槽 · 点行号槽设/取消断点"
-                } else {
-                    "串口 gdbstub 断点调试（需先连串口并构建）· 崩溃回溯自动符号化"
-                },
-                fontSize = 10.sp,
-                color = Muted,
-                modifier = Modifier.weight(1f),
-            )
-            if (!c.debugActive && (c.panicFrames.isNotEmpty() || c.boardInfo.isNotEmpty())) {
-                Box(Modifier.clickable { c.clearPanic() }.padding(horizontal = 6.dp)) {
+        if (!c.debugActive && (c.panicFrames.isNotEmpty() || c.boardInfo.isNotEmpty())) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                Box(Modifier.clickable { c.clearPanic() }.padding(horizontal = 6.dp, vertical = 2.dp)) {
                     Text("清空", fontSize = 10.sp, color = Color(0xFF9AA4B2))
                 }
             }

@@ -76,7 +76,12 @@
   },
     term: {
       write: function (b64) { term.write(b64ToBytes(b64)); },
-      clear: function () { term.clear(); },
+      clear: function () {
+        // xterm 的 term.clear() 在光标位于第一屏（无滚动，y=ybase=0）时是 no-op，
+        // 必须补发 ANSI 全清（2J 清屏 + 3J 清回滚 + H 光标归位）才保证有效
+        term.clear();
+        term.write('\x1b[2J\x1b[3J\x1b[H');
+      },
       fit: syncSize,
       focus: function () { term.focus(); }
     }

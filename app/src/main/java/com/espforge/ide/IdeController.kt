@@ -24,7 +24,6 @@ import java.io.File
 const val TERMINAL_TAB = "terminal"
 const val BUILD_TAB = "build"
 const val FLASH_TAB = "flash"
-const val SERIAL_TAB = "serial"
 const val DEBUG_TAB = "debug"
 const val GIT_TAB = "git"
 
@@ -725,6 +724,22 @@ class IdeController(private val activity: MainActivity) {
                             statusLine = buildInfo
                             appendBuild(if (code == 0) "── 构建成功 ──" else "── 构建失败 ──")
                         }
+                        if (code == 0) {
+                            // 后台预热调试信息（行表/DWARF/位置表/栈帧缓存），点「开始调试」时不用再等
+                            try {
+                                val elfFile = com.espforge.ide.run.PanicDecoder.findElf(p.dir)
+                                val tc = projectTarget(p.dir)?.takeIf { it == "esp32" || it == "esp32s3" } ?: chip
+                                if (elfFile != null) {
+                                    Thread({
+                                        try {
+                                            com.espforge.ide.run.ElfDebugInfo(tc, elfFile, p.dir).prepare {}
+                                        } catch (_: Throwable) {
+                                        }
+                                    }, "dbg-prewarm").start()
+                                }
+                            } catch (_: Throwable) {
+                            }
+                        }
                     }
                 }
             }
@@ -1075,7 +1090,7 @@ class IdeController(private val activity: MainActivity) {
             if (root != null) file = File(root, rel).takeIf { it.isFile }
         }
         if (file == null) {
-            toast = "源文件找不到：$rel"
+            debugNotice = listOf(debugNotice, "该位置不在当前工程内：$rel").filter { it.isNotBlank() }.joinToString("\n")
             js("CP.clearDebugLine()")
             return
         }
@@ -1185,7 +1200,10 @@ class IdeController(private val activity: MainActivity) {
             return
         }
         if (!serialOpen || conn == null) {
-            toast = "先连上 USB 串口"
+            toast = "正在自动连接 USB 串口…"
+            connectSerial(onDone = { ok ->
+                if (ok) startDebug() else toast = "没有检测到 USB 串口"
+            })
             return
         }
         val elfFile = com.espforge.ide.run.PanicDecoder.findElf(p.dir) ?: run {
@@ -1196,12 +1214,14 @@ class IdeController(private val activity: MainActivity) {
         debugDetachReq.set(false)
         bottomTab = DEBUG_TAB
         showTerminal = true
+        terminalHeight = maxOf(terminalHeight, 320)
         debugActive = true
         debugPaused = false
         debugBusy = true
         debugReason = "正在准备调试…"
         debugPrep = "正在准备调试…"
         debugNotice = ""
+        clearPanic()
         debugLine = 0
         debugVars = emptyList()
         debugStack = emptyList()
@@ -1246,7 +1266,7 @@ class IdeController(private val activity: MainActivity) {
                             debugReason = "板子没有响应 gdbstub"
                             debugNotice = "确认三点：\n" +
                                 "1) 固件已烧录，且 sdkconfig 打开了 CONFIG_ESP_SYSTEM_GDBSTUB_RUNTIME=y（新建工程默认已开，改完要重新构建烧录）\n" +
-                                "2) 调试串口是 UART（CH340/CP210x）；走 ESP32-S3 原生 USB-Serial/JTAG 口时固件要打 gdbstub 补丁（见 docs/usb-gdbstub）\n" +
+                                "2) 调试串口是 UART（CH340/CP210x）或带 gdbstub 补丁的原生 USB 口\n" +
                                 "3) 板子此刻在运行用户固件，不是下载模式"
                             statusLine = "调试启动失败"
                             toast = "板子没有响应 gdbstub"
@@ -1790,15 +1810,16 @@ class IdeController(private val activity: MainActivity) {
         statusLine = if (serialPorts.isEmpty()) "没找到 USB 串口" else "找到 ${serialPorts.size} 个串口"
     }
 
-    fun connectSerial(index: Int = 0) {
+    fun connectSerial(index: Int = 0, onDone: ((Boolean) -> Unit)? = null) {
         if (serialOpen) {
-            toast = "串口已经打开了"
+            onDone?.invoke(true)
             return
         }
         val list = com.espforge.ide.serial.UsbSerial.list(activity)
         serialPorts = list
         if (list.isEmpty()) {
             toast = "没有检测到 USB 设备：检查 OTG 线、板子供电、串口芯片型号"
+            onDone?.invoke(false)
             return
         }
         val info = list.getOrNull(index) ?: list.first()
@@ -1806,11 +1827,13 @@ class IdeController(private val activity: MainActivity) {
             ui {
                 if (!granted) {
                     toast = "USB 权限被拒绝"
+                    onDone?.invoke(false)
                     return@ui
                 }
                 val c = com.espforge.ide.serial.SerialConnection(activity, info)
                 if (!c.open(serialBaud)) {
                     toast = "打开串口失败（设备可能被别的 App 占用）"
+                    onDone?.invoke(false)
                     return@ui
                 }
                 conn = c
@@ -1819,11 +1842,11 @@ class IdeController(private val activity: MainActivity) {
                 synchronized(pendingSerial) { pendingSerial.reset() }
                 serialLabel = c.name
                 serialInfo = c.name + " · " + serialBaud + " bps"
-                bottomTab = SERIAL_TAB
                 showTerminal = true
                 serialJs("CP.term.clear()")
                 startSerialReader()
                 statusLine = "串口已连接：" + c.name
+                onDone?.invoke(true)
             }
         }
     }
@@ -1872,6 +1895,10 @@ class IdeController(private val activity: MainActivity) {
     fun serialReset() {
         val c = conn ?: return
         toast = "复位芯片"
+        if (!debugActive) {
+            debugNotice = ""
+            clearPanic()
+        }
         try {
             c.hardReset()
         } catch (_: Throwable) {
@@ -2115,9 +2142,10 @@ class IdeController(private val activity: MainActivity) {
             return
         }
         if (!serialOpen) {
-            toast = "先连上 USB 串口"
-            connectSerial()
-            bottomTab = SERIAL_TAB
+            toast = "正在自动检测 USB 串口…"
+            connectSerial(onDone = { ok ->
+                if (ok) flash() else toast = "没有检测到 USB 串口，烧录取消"
+            })
             return
         }
         val c = conn ?: return
@@ -2150,6 +2178,10 @@ class IdeController(private val activity: MainActivity) {
         }
         bottomTab = FLASH_TAB
         showTerminal = true
+        if (!debugActive) {
+            debugNotice = ""
+            clearPanic()
+        }
         stopSerialReader()
         val wasOpen = serialOpen
         Thread({
@@ -2169,12 +2201,7 @@ class IdeController(private val activity: MainActivity) {
                     statusLine = "烧录完成"
                     toast = "烧录完成"
                 }
-                // 烧完直接切到串口，看新固件的启动日志（工程里通常有 ESP_LOG）
-                if (wasOpen && serialOpen) {
-                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                        ui { if (serialOpen) bottomTab = SERIAL_TAB }
-                    }, 1200)
-                }
+                // 烧完留在烧录日志页；启动日志在调试页的串口控制台里看
             } catch (t: Throwable) {
                 ui {
                     flashing = false
@@ -2212,6 +2239,10 @@ class IdeController(private val activity: MainActivity) {
         val dir = File(App.ctx.filesDir, "terminal")
         dir.mkdirs()
         val f = File(dir, "init.sh")
+        // 剥离前缀必须按当前包名动态生成（debug 包带 .dev 后缀，写死 com.espforge.ide 永远匹配不上），
+        // 路径只显示到工程名：files/projects/blink[/子目录] → ~/blink[/子目录]
+        val filesA = App.ctx.filesDir.absolutePath
+        val filesB = "/data/data/${App.ctx.packageName}/files"
         val script = """
             |# CodePad shell init (auto-generated)
             |__esc=${'$'}(printf '\033')
@@ -2219,8 +2250,11 @@ class IdeController(private val activity: MainActivity) {
             |__cp_path() {
             |  __p="${'$'}PWD"
             |  case "${'$'}__p" in
-            |    /data/data/com.espforge.ide/files*) __p="${'$'}{__p#/data/data/com.espforge.ide/files}" ;;
-            |    /data/user/0/com.espforge.ide/files*) __p="${'$'}{__p#/data/user/0/com.espforge.ide/files}" ;;
+            |    $filesA*) __p="${'$'}{__p#$filesA}" ;;
+            |    $filesB*) __p="${'$'}{__p#$filesB}" ;;
+            |  esac
+            |  case "${'$'}__p" in
+            |    /projects/*) __p="${'$'}{__p#/projects}" ;;
             |  esac
             |  case "${'$'}__p" in
             |    "") printf '~' ;;
@@ -2252,26 +2286,7 @@ class IdeController(private val activity: MainActivity) {
     }
     private fun startSession() {
         android.util.Log.i("EspForge", "startSession: cwd=" + (project?.dir?.absolutePath ?: "?"))
-        val cwd = project?.dir ?: App.ctx.filesDir
-        val env = arrayOf(
-            "HOME=" + cwd.absolutePath,
-            "PATH=" + Toolchain.env()["PATH"] ?: "/system/bin:/system/xbin",
-            "CARGO_HOME=" + java.io.File(App.ctx.filesDir, "cargo-home").apply { mkdirs() }.absolutePath,
-            "TERM=xterm-256color",
-            "LANG=C.UTF-8",
-            "TMPDIR=" + App.ctx.cacheDir.absolutePath,
-            "ENV=" + shellInitFile().absolutePath,
-            "CODEPAD_PROJECT=" + (project?.name ?: "CodePad"),
-        )
-        val ok = session.start(cwd.absolutePath, 24, 80, env)
-        android.util.Log.i("EspForge", "startSession: ok=$ok ${session.info} cwd=" + cwd.absolutePath)
-        if (!ok) {
-            appendTerminal(
-                "\u001b[31mPTY 启动失败\u001b[0m（libptybridge.so 没加载：\u001b[38;5;244m" +
-                    (if (com.espforge.ide.term.Pty.loaded) "库已加载，forkpty/exec 失败" else "找不到 libptybridge.so") +
-                    "\u001b[0m）\r\n"
-            )
-        }
+        startSessionIn(project?.dir ?: App.ctx.filesDir)
     }
 
     fun onTerminalReady() {
@@ -2350,7 +2365,14 @@ class IdeController(private val activity: MainActivity) {
             "ENV=" + shellInitFile().absolutePath,
             "CODEPAD_PROJECT=" + (project?.name ?: "CodePad"),
         )
-        session.start(dir.absolutePath, 24, 80, env)
+        if (!session.start(dir.absolutePath, 24, 80, env)) {
+            android.util.Log.i("EspForge", "startSessionIn: failed cwd=" + dir.absolutePath)
+            appendTerminal(
+                "\u001b[31mPTY 启动失败\u001b[0m（libptybridge.so 没加载：\u001b[38;5;244m" +
+                    (if (com.espforge.ide.term.Pty.loaded) "库已加载，forkpty/exec 失败" else "找不到 libptybridge.so") +
+                    "\u001b[0m）\r\n"
+            )
+        }
     }
 
     // --------------------------------------------------------------- 编辑器

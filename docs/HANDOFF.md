@@ -20,8 +20,10 @@
 | **App 内「▶ 构建」** | ✅ **可用** | 真机从零完整构建 **66 秒 / 930 个目标**，见第六节 |
 | 终端面板 | ✅ 可用 | 真 PTY，有提示符，见第五节 |
 | 虚拟键盘 | ✅ 修好 | 终端里键盘不再挡住终端；编辑/搜索仍然不挤压编辑区 |
-| 烧录 / 串口 | ⚠️ 代码已写，未真机验证 | `serial/EspFlasher.kt` 自己实现 esptool ROM 协议 |
-| 断点调试 | ✅ 逻辑已实现（JVM 单测） | 串口 gdbstub：硬件断点/单步/局部变量/高亮跳转，见「九·七」 |
+| 烧录 / 串口 | ✅ 可用（真机验证） | `serial/EspFlasher.kt` 自己实现 esptool ROM 协议；自动检测串口，烧完单次干净复位 |
+| 断点调试 | ✅ 可用（真机验证） | 原生 USB-Serial/JTAG（需固件补丁，见「九·八」）与 UART 均可；硬件断点/单步/局部变量/高亮跳转 |
+| 内置 Git | ✅ 可用 | `assets/git.zip`（Termux git 2.56 + 依赖闭包，见「九·九」） |
+| 终端面板 | ✅ 可用 | 真 PTY，提示符显示 `~/工程名`，见第五节 |
 
 ### 已验证（真机，删掉 `build/` 和 `sdkconfig` 后从零开始）
 
@@ -381,12 +383,12 @@ $py -m esptool -p COM7 --no-stub --chip esp32s3 write-flash --flash-size 16MB 0x
 
 ## 十、下一步
 
-1. **烧录**：App 侧已补齐 `SPI_ATTACH` / `SPI_SET_PARAMS` / 关看门狗 / 5 参数 `FLASH_BEGIN`，
-   待真机复验（板子插平板、adb 走无线）
-2. **串口面板**：`createSerialWebView` 的 AssetLoader 已补（以前会白屏），真机确认能出日志
-3. ~~gdbstub 断点调试~~ 已实现（见「九·七」）：`app/src/test` 有 14 项 JVM 单测覆盖协议/会话/DWARF；真机硬件联调待插板验证
+1. ~~烧录~~ ✅ 真机验证过（esp32s3；烧完单次复位，不再有 Core1 cache panic）
+2. ~~串口面板~~ ✅ 已并入「调试」页左右分屏，真机可用
+3. ~~gdbstub 断点调试~~ ✅ 真机验证（见「九·七」「九·八」，15 项 JVM 单测）
 4. 资源包重新打包：把第四节的修补预先打进 zip（App 侧仍会幂等检查，双保险）
 5. 换一台 Android 设备复测：确认这份 seccomp 杀名单是华为的策略还是 Android 12 通用
+6. gdbstub 首次 attach 偶发超时：App 侧已加 `?` 探测兜底，若再复现先复位板子再排查
 
 ---
 
@@ -547,3 +549,49 @@ v1.0.0 资源包 `tools/cmake/lib` 缺 Termux 版 libcurl 依赖，cmake 一启�
 5. 首次 `c/s` 之后 `sdkconfig` 里注意 `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` 时 `esp_gdbstub`
    真实停止信号为 `T0b`（某些入口）需靠 `waitForStop` 的 T/S 通配兼容，现有实现已覆盖。
 6. 单测：假 gdbstub 的 `s` 现在会多发 `T05`（复现真机），新增 `stepOutRestoresCall8ReturnAddressFromA0`。
+
+---
+
+## 九·九、本轮：UI 统一 / 烧录复位 / 内置 Git / 终端修复（2026-12-15）
+
+### UI 一致性
+
+- 主工具栏固定三入口：构建（锤子 `Hardware`）/ 烧录 / 调试启动；调试启动**空闲灰色、调试中绿色**，
+  点它回到调试面板。继续/单步/停止只在调试面板自己的顶部栏出现。
+- 底部面板顶部栏只放「本面板专属」操作；构建/烧录与主工具栏重复的按钮已删。
+- 「调试」页左右分屏（左 42% 调试信息 / 右 58% 串口），串口连接/断开/清屏在右侧串口栏；
+  烧录自动检测串口、不再跳页。
+
+### 调试/烧录
+
+- 烧录收尾改为**单次干净复位**（`FLASH_END` 留在 loader → RTS 复位一次）。
+  之前的「软复位 + 二次 RTS 复位」在 S3 上偶发 Core1 `Cache disabled but cached memory region
+  accessed` panic（CPU1 启动自旋窗口被二次复位打断）。
+- gdbstub 初始化**延迟到 `main_task`**（调度器启动后）：`esp_gdbstub_init()` 原来在启动早期挂
+  USB 中断，CPU1 还在 flash 自旋，cache 一关就 panic。补丁文件
+  `docs/usb-gdbstub/app_startup.c`（freertos 组件），与 `gdbstub.c`/`gdbstub_transport.c` 一起
+  用 `assets/fwp/apply.sh` 打进资源包。
+- attach 超时兜底：先发 `?` 探测，目标已停在 gdbstub（上次会话被强杀）可直接接管。
+- ELF 调试信息：磁盘缓存 `.espforge-dbg/<elf>-<size>-<mtime>/` + 工程外 CU 过滤 + 三线程并行，
+  首次加载 ~40s → ~9s，命中缓存 ~1s。
+
+### 内置 Git
+
+- `assets/git.zip`：Termux git 2.56.1 + 依赖闭包（libcurl/openssl4/libexpat/libiconv/pcre2/
+  zlib/libssh2/nghttp2-3/ngtcp2/zstd/lzma/ca-certificates），已去重（主 `git` 二进制含全部内建
+  命令，libexec 只留 remote 助手和 shell 辅助）。
+- `Toolchain.ensureGit` 解压后给**所有**文件加执行位；`GitUtil.run` 显式设置 `GIT_EXEC_PATH` /
+  `GIT_SSL_CAINFO`（内置 git 不在 Termux 前缀里，这两项缺了远端助手和 https 都会失败）。
+- 真机验证：status/add/commit/log 正常，Git 面板显示分支与提交历史。
+
+### 终端
+
+- 提示符路径按当前包名动态剥离前缀（debug 包带 `.dev`，写死包名永远匹配不上），
+  `files/projects/<name>[/sub]` → `~/<name>[/sub]`。
+- 清屏修复：xterm 的 `term.clear()` 在光标位于第一屏（无滚动）时是 no-op，补发
+  `\x1b[2J\x1b[3J\x1b[H` 保证任何状态都生效；「重启会话」随之修好（不再拼在旧行上）。
+- `startSession` 并入 `startSessionIn`，顺手修掉 `"PATH=" + env ?: fallback` 的优先级错误。
+
+### 单测
+
+15 项 JVM 单测全部通过（`gradlew :app:testDebugUnitTest`）。
