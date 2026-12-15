@@ -17,8 +17,9 @@ dist/
 *.jks
 *.keystore
 
-# 内置工具链（体积大，不进仓库）
+# 内置工具链（体积大，不进仓库）；git.zip 例外：内置 git 随 APK 分发
 app/src/main/assets/*.zip
+!app/src/main/assets/git.zip
 
 # Monaco/xterm 打包中间产物
 .webbuild/

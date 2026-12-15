@@ -859,8 +859,9 @@ object Toolchain {
                             if (e.isDirectory) o.mkdirs() else {
                                 o.parentFile?.mkdirs()
                                 o.outputStream().use { out -> zip.copyTo(out, 1 shl 16) }
+                                // libexec/git-core 下的远端助手等也必须可执行
+                                o.setExecutable(true, false)
                             }
-                            if (e.name.contains("bin/")) o.setExecutable(true, false)
                         }
                         zip.closeEntry()
                         e = zip.nextEntry

@@ -27,6 +27,14 @@ object GitUtil {
         env["GIT_PAGER"] = "cat"
         env["GIT_TERMINAL_PROMPT"] = "0"
         env["GIT_TEMPLATE_DIR"] = File(Toolchain.gitRoot(), "share/git-core/templates").absolutePath
+        // 内置 git 不是装在 Termux 前缀里，exec-path 和 CA 路径都要显式指过去
+        env["GIT_EXEC_PATH"] = File(Toolchain.gitRoot(), "libexec/git-core").absolutePath
+        env["GIT_SSL_CAINFO"] = File(Toolchain.gitRoot(), "etc/tls/cert.pem").absolutePath
+        env["PATH"] = listOf(
+            File(Toolchain.gitRoot(), "bin").absolutePath,
+            "/system/bin",
+            "/system/xbin",
+        ).joinToString(":")
         env["GIT_AUTHOR_NAME"] = "EspForge"
         env["GIT_AUTHOR_EMAIL"] = "espstudio@local"
         env["GIT_COMMITTER_NAME"] = "EspForge"
